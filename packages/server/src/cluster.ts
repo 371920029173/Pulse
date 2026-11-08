@@ -5,6 +5,7 @@ import { createLogger, type SheConfig, type LLMMessage, type StreamChunk } from 
 import { OpenAIProvider } from '@she/agent-runtime';
 import { AnthropicProvider } from '@she/agent-runtime';
 import type { LLMProvider } from '@she/shared';
+import { SandboxShell, createTools } from '@she/sandbox';
 import { loadStateFile, saveStateFile } from './state-file.js';
 import {
   clusterAutoSettings,
@@ -575,6 +576,45 @@ export function renderClaimAudit(findings: RoomClaimFinding[]): string {
   ].join('\n');
 }
 
+
+/**
+ * 群成员能用的工具集：**只读**。
+ *
+ * 为什么必须给：不给的话成员只能靠猜。一次真实的群运行里，七个成员为了"项目在哪个目录"辩论了
+ * 三整轮，最后得出"我们没有执行通道"——而工作区路径一直在 `config.workspace.root` 里躺着。
+ * 这不是模型笨，是**我们把它的眼睛蒙上了还问它看见什么**。
+ *
+ * 为什么只给只读：群里没有确认票的界面。`fs_write`、危险 `shell` 只会换来一句"需要批准"，
+ * 而没有人能批准——与其给一把打不开的锁，不如只提供拿得到的证据：读文件、列目录、搜索、跑只读命令。
+ */
+export const CLUSTER_READ_TOOLS = ['fs_read', 'fs_list', 'grep', 'shell', 'map_whereis', 'map_lookup'] as const;
+
+export function createClusterReadTools(config: SheConfig) {
+  const root = config.workspace.root;
+  const allowed = new Set<string>(CLUSTER_READ_TOOLS);
+  /*
+   * 构造失败不拖垮整轮：没有工具是"退回旧行为"，抛出去是"群直接不工作"。
+   * 测试里传的是最小配置（没有 kb / sandbox），线上缺配置同样该降级而不是炸。
+   */
+  try {
+    const shell = new SandboxShell(root, config.sandbox);
+    const all = createTools(shell, root, {
+      allowAllCommands: false,
+      kbDbPath: config.kb?.dbPath,
+    });
+    return {
+      definitions: all.definitions.filter((d) => allowed.has(d.name)),
+      execute: (name: string, args: Record<string, unknown>) => {
+        if (!allowed.has(name)) return Promise.resolve(`Error: 群里只能读，不能 ${name}`);
+        return all.execute(name, args);
+      },
+    };
+  } catch (err) {
+    log.warn(`群成员工具集构造失败，这一轮退回无工具：${err instanceof Error ? err.message : String(err)}`);
+    return { definitions: [], execute: async () => 'Error: 工具不可用（构造失败）' };
+  }
+}
+
 /** Plan tool calls one member may make in one turn before it has to speak. */
 const MAX_PLAN_TOOL_STEPS = 6;
 
@@ -589,15 +629,30 @@ async function memberSpeak(opts: {
   onEvent?: (ev: StreamChunk & { member?: string; phase?: string; name?: string }) => void;
   /** The room's shared plan tools; absent when SHE_CLUSTER_PLAN=0. */
   planTools?: ReturnType<typeof createGroupPlanTools>;
+  /** 只读工具集（读文件 / 列目录 / grep / 只读命令 / KB / 地图）。见 createClusterReadTools。 */
+  readTools?: ReturnType<typeof createClusterReadTools>;
   signal?: AbortSignal;
   providerFactory?: (config: SheConfig) => LLMProvider;
 }): Promise<ClusterMessage> {
-  const { config, room, member, userGoal, phase, parallelGroup, store, onEvent, planTools, signal } = opts;
+  const { config, room, member, userGoal, phase, parallelGroup, store, onEvent, planTools, readTools, signal } = opts;
   const provider = (opts.providerFactory ?? createProvider)(config);
   const roster = room.members
     .map((m) => `- ${m.name}（${m.title}，阶段 ${m.phase}）${m.id === member.id ? ' ← 这是你' : ''}`)
     .join('\n');
+  /*
+   * 「你在哪」必须写进系统提示。
+   *
+   * 一次真实的群运行（2026-11-08）里，七个成员为了"项目在哪个目录"辩论了三轮，最后集体得出
+   * "我们没有执行通道"的错误结论 —— 而工作区路径一直就在 config.workspace.root 里。
+   * 不给坐标，模型只会拿训练记忆去猜，猜出来的项目名听起来还很合理，这才是最坏的一种错。
+   */
+  const toolNames = [...(planTools?.definitions ?? []), ...(readTools?.definitions ?? [])].map((d) => d.name);
   const system = `你在 Pulse 自动化讨论群里发言。
+
+## 你在哪里
+工作区根目录：${config.workspace.root}
+你正在这个目录里工作。讨论、勘察、跑命令都指这里 —— 不要问用户"项目在哪个目录"，
+也不要猜一个项目名；要用证据说话就调用工具（下面列了你能用的）。
 你是：${member.name}（${member.title}）
 阶段：${phase}
 
@@ -612,6 +667,15 @@ ${roster || '（当前没有其他成员）'}
 - 可以引用群里前人发言。并行时你们同时写，看不到彼此这一轮还没写完的内容。
 - 分派任务用「@名字 + 任务」点名；全部做完时领导写【收工】；需要用户拍板时用问号结尾提问。
 - 群里有共享计划（plan_create / plan_update / plan_add_steps / plan_get）：领导建计划并在步骤标题里写负责人，成员做完自己那步就 plan_update。
+
+## 你能用的工具
+${toolNames.length ? toolNames.join(' / ') : '（本次没有可用工具 —— 见下面的诚实条款）'}
+${readTools?.definitions.length ? '- 读文件用 fs_read / fs_list，找东西用 grep，只读命令用 shell（写操作需要用户批准，群里批不了）。' : ''}
+
+## 诚实条款（违反这条比答不出来更糟）
+- 没有对应工具，就说"我没有这个工具"，然后**请用户跑**或**换个能验证的角度**；不要假装跑过命令。
+- 引用事实要给证据：file:line、命令原文、工具输出。拿不到证据时，明确写"未验证"。
+- 禁止用"应该是""大概"来填一张本该有证据的表。
 
 ## 角色 skill
 ${member.skill}`;
@@ -642,11 +706,12 @@ ${transcriptFor(room)}
       onEvent?.({ ...chunk, member: member.id, name: member.name, phase });
     }
   };
-  const tools = planTools?.definitions.length ? planTools.definitions : undefined;
+  const tools = [...(planTools?.definitions ?? []), ...(readTools?.definitions ?? [])];
+  const allTools = tools.length ? tools : undefined;
   try {
-    let reply = await provider.chat(messages, tools, onChunk, signal);
+    let reply = await provider.chat(messages, allTools, onChunk, signal);
     // A short plan-only tool loop. Messages are appended, never rewritten (prefix cache).
-    for (let step = 0; planTools && tools && reply.tool_calls?.length && step < MAX_PLAN_TOOL_STEPS; step++) {
+    for (let step = 0; allTools && reply.tool_calls?.length && step < MAX_PLAN_TOOL_STEPS; step++) {
       messages.push(reply);
       for (const call of reply.tool_calls ?? []) {
         let args: Record<string, unknown> = {};
@@ -655,12 +720,16 @@ ${transcriptFor(room)}
         } catch {
           /* malformed arguments: the tool reports what is missing */
         }
-        const out = await planTools.execute(call.function.name, args);
+        const isPlan = (planTools?.definitions ?? []).some((d) => d.name === call.function.name);
+        const out = isPlan
+          ? await planTools!.execute(call.function.name, args)
+          : await readTools!.execute(call.function.name, args);
         messages.push({ role: 'tool', content: out, tool_call_id: call.id });
-        if (call.function.name !== 'plan_get') toolNotes.push(`〔${call.function.name}〕${out.trim().slice(0, 800)}`);
+        if (call.function.name !== 'plan_get' && !isPlan) toolNotes.push(`〔${call.function.name}·证据〕${out.trim().slice(0, 400)}`);
+        else if (call.function.name !== 'plan_get') toolNotes.push(`〔${call.function.name}〕${out.trim().slice(0, 800)}`);
         onEvent?.({ type: 'status', content: `${member.name} ${call.function.name}`, member: member.id, phase } as any);
       }
-      reply = await provider.chat(messages, tools, onChunk, signal);
+      reply = await provider.chat(messages, allTools, onChunk, signal);
     }
     if (!text && reply.content) text = reply.content;
   } catch (err) {
@@ -789,6 +858,13 @@ async function runRounds(
 ): Promise<ClusterRoom> {
   const settings = clusterAutoSettings(opts.config);
   const planTools = settings.planTools ? createGroupPlanTools(opts.config.workspace.root, opts.roomId) : undefined;
+  /*
+   * 只读工具集：整轮建一次，成员共享。
+   *
+   * 每次发言都 new 一个 SandboxShell 会重复做路径校验与保护登记，而它们对同一轮是同一份配置；
+   * 共享一份也让"同一轮里谁能看到什么"只有一个答案。
+   */
+  const readTools = createClusterReadTools(opts.config);
 
   opts.store.reloadMemberSkills(opts.config.workspace.root, opts.roomId);
   opts.store.setStatus(opts.roomId, 'running');
@@ -835,6 +911,7 @@ async function runRounds(
         store: opts.store,
         onEvent: opts.onEvent,
         planTools,
+        readTools,
         signal,
         providerFactory: opts.providerFactory,
       });
