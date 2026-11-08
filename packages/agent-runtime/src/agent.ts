@@ -85,6 +85,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { sessionStateDir, workspaceStateFile } from './session-state.js';
 import {
+  writeDigestToKb,
   anchorsIn,
   appliedMessages,
   breakdownRequest,
@@ -3875,6 +3876,19 @@ export class Agent {
     this.compactionNote = `【压缩提示】刚刚把 ${state.covered} 条消息换成了摘要 — 摘要只保留结论，原话已不在上下文里。\n` +
       `如果这期间有重要决议/约定/踩坑还没写下来，先 memo_add 或 kb_upsert 记一条，再继续干活。`;
       this.compactions += 1;
+
+      /*
+       * 把摘要落一条 KB（用户 2026-11-07 的 C 项）。默认关：写库不可逆，只有显式打开才做。
+       * 失败只记一行日志 —— 压缩是保命动作，不能因为记忆库出问题就失败。
+       */
+      if (process.env.SHE_DIGEST_TO_KB === '1' && this.sessionId) {
+        const wrote = writeDigestToKb(
+          (this.kbEngine as unknown as Parameters<typeof writeDigestToKb>[0]),
+          this.sessionId,
+          state,
+        );
+        if (!wrote.wrote) log.warn(`压缩摘要没能落进知识库（压缩本身成功）：${wrote.reason ?? '未知原因'}`);
+      }
       this.persistCompaction();
       // 紧接着那一次请求会付掉前缀重算的钱，等 usage 回来量它。
       this.awaitingMissSample = true;

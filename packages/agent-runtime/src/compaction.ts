@@ -496,6 +496,54 @@ export function userLinesExcerpt(head: readonly LLMMessage[], perRow = 120, maxC
 }
 
 /** 粘进请求的那条摘要消息。**角色是 user**：见 `chooseCutIndex()` 里关于交替的说明。 */
+/**
+ * 把一次压缩的摘要落成一条 KB 记忆（用户 2026-11-07 的 C 项）。
+ *
+ * 为什么值得：归档文件会被清、上下文会全丢，而"当时定了什么"应该在记忆库里留一条可检索的路由。
+ * 为什么默认关（`SHE_DIGEST_TO_KB=1` 才写）：往 KB 写节点不可逆（要 retire 才撤），
+ * 而"这条摘要值不值得进库"目前只有模型能判 —— 与仓库既有纪律一致（候选只打印，由模型决定写不写）。
+ *
+ * 三条硬要求，都是被真事故逼出来的：
+ *   1. **同会话只建一个组**：`createGroup` 没有去重，重复压缩会造出一堆同名组（树的碎片化就是这么来的）；
+ *   2. **失败不许影响压缩**：压缩是保命动作，写库只是附赠；出错就返回 wrote:false，绝不向上抛；
+ *   3. **标题带日期与主题**：检索键要能被搜到，`2026-11-07 · 切点必须落在 assistant 上` 比 `压缩摘要` 有用得多。
+ */
+export interface CompactionKbSink {
+  getAllGroups(): Array<{ id: string; name: string; parentGroupId?: string | null }>;
+  createGroup(name: string, parentId?: string): { id: string };
+  addMemoryMaintained(groupId: string, kind: string, title: string, content: string, metadata?: Record<string, unknown>): unknown;
+}
+
+export function writeDigestToKb(
+  sink: CompactionKbSink,
+  sessionId: string,
+  state: { digest: string; at: string; covered: number; source: 'model' | 'extractive'; firstDigest?: string },
+): { wrote: boolean; reason?: string } {
+  const digest = String(state.digest ?? '').trim();
+  if (!digest) return { wrote: false, reason: '摘要为空' };
+
+  // 主题 = 摘要里第一行有内容的文字（去掉 markdown 标记），截 60 字。
+  const plainLines = digest.split(/\r?\n/).map((l) => l.replace(/^[\s*\-]+/, '').trim()).filter((l) => l.length > 0);
+  const firstLine = plainLines.find((l) => !l.startsWith('#')) ?? plainLines[0] ?? '压缩摘要';
+  const topic = firstLine.slice(0, 60);
+  const day = String(state.at).slice(0, 10);
+
+  try {
+    const groupName = `sessions/${sessionId}/compactions`;
+    const existing = sink.getAllGroups().find((g) => g.name === groupName && !g.parentGroupId);
+    const groupId = existing?.id ?? sink.createGroup(groupName).id;
+    sink.addMemoryMaintained(
+      groupId,
+      'fact',
+      `${day} · ${topic}`,
+      digest,
+      { kind: 'compaction', at: state.at, covered: state.covered, digestSource: state.source, hasEarlyMemory: Boolean(state.firstDigest) },
+    );
+    return { wrote: true };
+  } catch (err) {
+    return { wrote: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
 export function digestMessage(
   state: Pick<CompactionState, 'digest' | 'covered' | 'source' | 'at' | 'sourcePath' | 'anchors' | 'kbCandidates' | 'mapRefs' | 'firstDigest' | 'archives'>,
 ): LLMMessage {

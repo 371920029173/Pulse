@@ -705,4 +705,40 @@ console.log(`\n${failures === 0 ? 'PASS  context-budget-check' : `FAIL (${failur
   check('主题写进去了（检索的真正入口）', /切点必须落在 assistant 上/.test(withIdx.content), '');
 }
 
+
+/* ── C：压缩摘要能落成一条 KB 记忆（去重组 / 失败不阻塞） ── */
+{
+  const { writeDigestToKb } = await import('../packages/agent-runtime/dist/compaction.js');
+  const state = { digest: '## 项目状态\n目标是 X，已定用 Y。', at: '2026-11-07T10:00:00.000Z', covered: 40, source: 'model' };
+
+  const made = [];
+  const fresh = {
+    getAllGroups: () => [],
+    createGroup: (name) => { made.push(['create', name]); return { id: 'g1' }; },
+    addMemoryMaintained: (gid, kind, title, content) => { made.push(['add', gid, kind, title, content]); },
+  };
+  const r1 = writeDigestToKb(fresh, 'sess_a', state);
+  check('开关打开时写入一条记忆', r1.wrote === true, r1.reason ?? '');
+  check('组名是 sessions/<id>/compactions', made.some((m) => m[0] === 'create' && m[1] === 'sessions/sess_a/compactions'), JSON.stringify(made));
+  check('标题带日期与主题（检索键要能被搜到）', made.some((m) => m[0] === 'add' && /^2026-11-07 · 目标是 X/.test(m[3])), JSON.stringify(made.filter((m) => m[0] === 'add')));
+  check('正文就是摘要本身', made.some((m) => m[0] === 'add' && m[4].includes('已定用 Y')), '');
+
+  const reused = [];
+  const existing = {
+    getAllGroups: () => [{ id: 'g9', name: 'sessions/sess_a/compactions', parentGroupId: null }],
+    createGroup: (name) => { reused.push(['create', name]); return { id: 'gX' }; },
+    addMemoryMaintained: () => { reused.push(['add']); },
+  };
+  const r2 = writeDigestToKb(existing, 'sess_a', state);
+  check('【关键】已有同名组时不再建新组（否则每次压缩多一个同名组）', r2.wrote === true && reused.filter((m) => m[0] === 'create').length === 0, JSON.stringify(reused));
+
+  const boom = {
+    getAllGroups: () => [],
+    createGroup: () => { throw new Error('KB 挂了'); },
+    addMemoryMaintained: () => {},
+  };
+  const r3 = writeDigestToKb(boom, 'sess_a', state);
+  check('【关键】写库失败不抛异常（压缩是保命动作）', r3.wrote === false && /KB 挂了/.test(r3.reason ?? ''), r3.reason ?? '');
+}
+
 process.exit(failures === 0 ? 0 : 1);
