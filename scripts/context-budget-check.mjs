@@ -671,4 +671,16 @@ console.log(`\n${failures === 0 ? 'PASS  context-budget-check' : `FAIL (${failur
   check('当前摘要也在（不是用它替换）', /第二份：最近在改 A。/.test(second.content), '');
 }
 
+
+/* ── 摘要指令必须是"知识优先"的两节结构，而不是"最近发生了什么" ── */
+{
+  const { digestInstruction } = await import('../packages/agent-runtime/dist/compaction.js');
+  const one = digestInstruction(5000);
+  check('摘要指令要求两节：项目状态 + 最近事件', one.includes('## 项目状态') && one.includes('## 最近事件'), '');
+  check('【关键】项目状态明确"只增不减、不许简化或省略"', /只增不减/.test(one) && /不许简化或省略/.test(one), '');
+  check('项目状态要求保留决定与理由（不只是事件）', /决定与理由/.test(one) && /被否掉的方案/.test(one), '');
+  check('关键标识符要求原样保留（路径/命令/数字/报错原文）', /file:line/.test(one) && /报错原文/.test(one), '');
+  check('上限写进了指令（maxChars 生效）', one.includes('5000'), '');
+}
+
 process.exit(failures === 0 ? 0 : 1);
