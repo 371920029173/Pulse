@@ -653,4 +653,22 @@ console.log('\n12. 自校准与取回锚点');
 
 cleanup();
 console.log(`\n${failures === 0 ? 'PASS  context-budget-check' : `FAIL (${failures})  context-budget-check`}`);
+
+/* ── 早期记忆：第一份摘要必须逐字活下来（压第二次也不许改写） ── */
+{
+  const { digestMessage } = await import('../packages/agent-runtime/dist/compaction.js');
+  const base = {
+    covered: 40, source: 'model', at: '2026-11-07T00:00:00.000Z',
+    sourcePath: null, anchors: [], kbCandidates: [], mapRefs: undefined,
+  };
+  const first = digestMessage({ ...base, digest: '第一份：目标是 X，已定用 Y，硬约束 Z。', firstDigest: undefined });
+  check('首份摘要本身不带"早期记忆"一节（否则同段话出现两遍）',
+    !first.content.includes('早期记忆'), first.content.slice(0, 60));
+
+  const second = digestMessage({ ...base, digest: '第二份：最近在改 A。', firstDigest: '第一份：目标是 X，已定用 Y，硬约束 Z。' });
+  check('【关键】第二次压缩时，第一份摘要逐字保留', /第一份：目标是 X，已定用 Y，硬约束 Z。/.test(second.content), second.content.slice(0, 120));
+  check('并且标注成"早期记忆"，不是混在正文里', /早期记忆/.test(second.content), '');
+  check('当前摘要也在（不是用它替换）', /第二份：最近在改 A。/.test(second.content), '');
+}
+
 process.exit(failures === 0 ? 0 : 1);

@@ -3824,6 +3824,8 @@ export class Agent {
         kbCandidates: kbCandidates(history.slice(0, cut)),
         nextFingerprint: fingerprint(history[cut]),
         digest: digest.text,
+        // 第一份摘要逐字保留：压第二次时它已经在 prev 里，继续往下传。
+        firstDigest: this.compactionState?.firstDigest?.trim() ? this.compactionState.firstDigest : digest.text,
         source: digest.source,
         at,
         reason,

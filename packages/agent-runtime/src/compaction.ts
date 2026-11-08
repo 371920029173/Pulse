@@ -172,6 +172,14 @@ export interface CompactionState {
   nextFingerprint: string;
   /** 冻结的摘要正文。这一串之后每轮原样重发，不再重算。 */
   digest: string;
+  /**
+   * **第一份**摘要（逐字保留，永不改写）。
+   *
+   * 用户 2026-11-07 指出：反复压缩时，新摘要概括的是"上一份摘要所说的事件"，项目记忆逐轮衰减；
+   * 一个插曲导致压缩，就可能把整个项目背景洗掉。所以最早那份认知要像化石一样留在这里，
+   * 每次照抄进抬头 —— 它的长度是几十到几百字符，比"丢失项目记忆"便宜得多。
+   */
+  firstDigest?: string;
   /** 摘要哪来的。要显示给用户 —— 机械摘要不该看起来像模型总结。 */
   source: 'model' | 'extractive';
   /**
@@ -455,7 +463,7 @@ export function userLinesExcerpt(head: readonly LLMMessage[], perRow = 120, maxC
 
 /** 粘进请求的那条摘要消息。**角色是 user**：见 `chooseCutIndex()` 里关于交替的说明。 */
 export function digestMessage(
-  state: Pick<CompactionState, 'digest' | 'covered' | 'source' | 'at' | 'sourcePath' | 'anchors' | 'kbCandidates' | 'mapRefs'>,
+  state: Pick<CompactionState, 'digest' | 'covered' | 'source' | 'at' | 'sourcePath' | 'anchors' | 'kbCandidates' | 'mapRefs' | 'firstDigest'>,
 ): LLMMessage {
   const who = state.source === 'model' ? '模型总结' : '机械折叠';
   /*
@@ -483,6 +491,14 @@ export function digestMessage(
    * 它说的是"这几行现在只活在这份摘要与原文里"，并要求先查证再补记 —— 不替模型写库，
    * 因为自动写进 KB 是不可逆的（要 retire 才能撤），而"该不该记"只有模型看着上下文能判。
    */
+  /*
+   * 早期记忆：第一份摘要原样照抄（不参与本轮概括）。
+   * 只在"它确实和当前摘要不同"时印，否则同一段话会出现两遍。
+   */
+  const early = state.firstDigest && state.firstDigest.trim() && state.firstDigest.trim() !== state.digest.trim()
+    ? `\n\n## 早期记忆（第一份摘要，逐字保留，不要改写）\n${state.firstDigest}`
+    : '';
+
   const harvest = state.kbCandidates?.length
     ? `\n\n另外：被折叠的那一段里，下面这几行看着是"该记住的"（决定 / 约定 / 踩坑 / 环境），`
       + `现在只活在这份摘要与原文里。请**先逐条 \`kb_query\` 查证**，查不到的用 \`kb_upsert\` 补记`
@@ -496,6 +512,7 @@ export function digestMessage(
     content:
       `[压缩记录] 本次对话较早的 ${state.covered} 条记录因为上下文接近模型上限，已被压缩成下面这份摘要`
       + `（${who}，${state.at}）。${where}${anchors}\n\n`
+      + early
       + harvest
       + (state.mapRefs ? `\n\n${state.mapRefs}` : '')
       + state.digest,
