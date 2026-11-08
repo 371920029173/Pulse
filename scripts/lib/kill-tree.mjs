@@ -66,12 +66,16 @@ export function killTree(pid) {
     /*
      * 先认人，再动手：PID 会被复用，直接 taskkill 等于闭着眼睛按下扳机。
      */
+    /*
+     * 只在**确证**是系统进程时才拒杀。
+     *
+     * 第一版写成"查不到映像名就当它已经不在"（return true），代价是孤儿服务不再被回收 ——
+     * packages/server 的 mcp-optin 测试当场红了（EBUSY: rmdir …\she-mcp-optin-ws-…，子进程占着 cwd）。
+     * 正确口径：**能被证明是关键进程 → 拒；证不出来 → 按老办法杀**。
+     * 蓝屏要防的是 svchost 这一类，而它们在 tasklist 里永远是可见的。
+     */
     const image = imageNameOf(pid);
-    if (!image) return true; // 已经不在了，没什么可杀
-    if (CRITICAL_IMAGES.has(image)) {
-      // 绝不杀：这是系统进程，杀它 = 蓝屏。留给调用方去查"为什么我们会拿到这个 PID"。
-      return false;
-    }
+    if (CRITICAL_IMAGES.has(image)) return false;
     spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     return true;
   }
