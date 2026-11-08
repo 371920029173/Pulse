@@ -683,4 +683,26 @@ console.log(`\n${failures === 0 ? 'PASS  context-budget-check' : `FAIL (${failur
   check('上限写进了指令（maxChars 生效）', one.includes('5000'), '');
 }
 
+
+/* ── 归档索引：模型必须永远知道"哪一份归档里有哪一段" ── */
+{
+  const { digestMessage } = await import('../packages/agent-runtime/dist/compaction.js');
+  const base = { covered: 40, source: 'model', at: '2026-11-07T00:00:00.000Z', sourcePath: 'x', anchors: [], kbCandidates: [] };
+  const without = digestMessage({ ...base, digest: 'd' });
+  check('没有归档时不印索引（空表会被读成"有线索"）', !without.content.includes('归档索引'), without.content.slice(0, 60));
+
+  const withIdx = digestMessage({
+    ...base, digest: 'd',
+    archives: [
+      { path: '.she/sessions/s/compacted/a.jsonl', entries: 40, from: 0, to: 39, topic: '切点必须落在 assistant 上' },
+      { path: '.she/sessions/s/compacted/b.jsonl', entries: 12, from: 40, to: 51, topic: '压缩档落盘失败要降级' },
+    ],
+  });
+  check('【关键】回执里有归档索引（路径 + 条数 + 下标范围 + 主题）',
+    /compacted\/a\.jsonl/.test(withIdx.content) && /40 条/.test(withIdx.content) && /第 0–39 条/.test(withIdx.content),
+    withIdx.content.slice(0, 160));
+  check('两份归档都在（不是只印最新那份）', /compacted\/b\.jsonl/.test(withIdx.content), '');
+  check('主题写进去了（检索的真正入口）', /切点必须落在 assistant 上/.test(withIdx.content), '');
+}
+
 process.exit(failures === 0 ? 0 : 1);

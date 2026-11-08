@@ -3826,6 +3826,18 @@ export class Agent {
         digest: digest.text,
         // 第一份摘要逐字保留：压第二次时它已经在 prev 里，继续往下传。
         firstDigest: this.compactionState?.firstDigest?.trim() ? this.compactionState.firstDigest : digest.text,
+        /*
+         * 归档索引：这份归档 + 之前那几份（最多 6 份）。主题取被折叠段里的第一条用户消息开头，
+         * 因为那就是"这段在谈什么"最便宜也最诚实的答案。
+         */
+        archives: (() => {
+          const prevArchives = this.compactionState?.archives ?? [];
+          if (!spilled.path) return prevArchives.slice(-6);
+          const firstUser = head.find((m) => m.role === 'user' && typeof m.content === 'string' && m.content.trim());
+          const topic = String(firstUser?.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 60) || '（无用户消息）';
+          const entry = { path: spilled.path, entries: cut, from: 0, to: cut - 1, topic };
+          return [...prevArchives, entry].slice(-6);
+        })(),
         source: digest.source,
         at,
         reason,

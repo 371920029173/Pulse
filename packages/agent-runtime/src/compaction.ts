@@ -156,6 +156,19 @@ export const MIN_KEEP_TOKENS = 4_000;
 export const DIGEST_MARK = '[压缩记录]';
 
 /** 一条已经冻结的压缩记录。落盘在会话目录里，重启后复用。 */
+/** 一份被折叠原文的索引条目（冻结在摘要里，让模型永远知道哪段在哪）。 */
+export interface CompactedArchive {
+  /** 工作区相对路径（`fs_read` / `grep` 直接可用）。 */
+  path: string;
+  /** 这份归档覆盖了多少条消息。 */
+  entries: number;
+  /** 覆盖的历史下标范围（含两端）。 */
+  from: number;
+  to: number;
+  /** 一句话主题（取自这段里第一条用户消息的开头）。 */
+  topic: string;
+}
+
 export interface CompactionState {
   v: 1;
   /**
@@ -170,6 +183,15 @@ export interface CompactionState {
    * 与 anchors 分开：anchors 是"原文里真的出现过的串"，标签不来自原文，混一起会让抬头变成假话。
    */
   mapRefs?: string;
+  /**
+   * 归档索引（最多留最近 6 份，越新越靠后）。
+   *
+   * 用户 2026-11-07：被压掉的原文能 fs_read 回去，但模型不知道**哪一份**里有它要找的东西。
+   * 把"路径 + 条数 + 下标范围 + 一句话主题"冻结进摘要，检索才有入口——否则路径只在
+   * 压缩那一刻出现过一次，下一次压缩就没了。
+   */
+  archives?: CompactedArchive[];
+
   /** 被折叠那一段里「像该记住的」候选（压缩时算一次、冻在这里随记录落盘；digestMessage 只印不重算）。 */
   kbCandidates?: KbCandidate[];
   coveredTo?: number;
@@ -475,7 +497,7 @@ export function userLinesExcerpt(head: readonly LLMMessage[], perRow = 120, maxC
 
 /** 粘进请求的那条摘要消息。**角色是 user**：见 `chooseCutIndex()` 里关于交替的说明。 */
 export function digestMessage(
-  state: Pick<CompactionState, 'digest' | 'covered' | 'source' | 'at' | 'sourcePath' | 'anchors' | 'kbCandidates' | 'mapRefs' | 'firstDigest'>,
+  state: Pick<CompactionState, 'digest' | 'covered' | 'source' | 'at' | 'sourcePath' | 'anchors' | 'kbCandidates' | 'mapRefs' | 'firstDigest' | 'archives'>,
 ): LLMMessage {
   const who = state.source === 'model' ? '模型总结' : '机械折叠';
   /*
@@ -511,6 +533,14 @@ export function digestMessage(
     ? `\n\n## 早期记忆（第一份摘要，逐字保留，不要改写）\n${state.firstDigest}`
     : '';
 
+  /*
+   * 归档索引：只在有条目时印。写清"哪一份、多少条、什么主题"，检索才有入口。
+   */
+  const archiveIndex = state.archives?.length
+    ? '\n\n归档索引（原文都在，按需 fs_read / grep；不要为了看全量重跑对话）：'
+      + state.archives.map((a) => `\n- ${a.path} · ${a.entries} 条（第 ${a.from}–${a.to} 条）· ${a.topic}`).join('')
+    : '';
+
   const harvest = state.kbCandidates?.length
     ? `\n\n另外：被折叠的那一段里，下面这几行看着是"该记住的"（决定 / 约定 / 踩坑 / 环境），`
       + `现在只活在这份摘要与原文里。请**先逐条 \`kb_query\` 查证**，查不到的用 \`kb_upsert\` 补记`
@@ -523,7 +553,7 @@ export function digestMessage(
     role: 'user',
     content:
       `[压缩记录] 本次对话较早的 ${state.covered} 条记录因为上下文接近模型上限，已被压缩成下面这份摘要`
-      + `（${who}，${state.at}）。${where}${anchors}\n\n`
+      + `（${who}，${state.at}）。${where}${anchors}${archiveIndex}\n\n`
       + early
       + harvest
       + (state.mapRefs ? `\n\n${state.mapRefs}` : '')
