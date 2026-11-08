@@ -1084,6 +1084,8 @@ async function runRounds(
     // ── 5. automation mode: keep going while the summary left work assigned ──
     let autoRound = 0;
     let stalls = 0;
+    /* 连续"只在推演、没有任何工具证据"的轮数。见下面的空转判据。 */
+    let emptyRounds = 0;
     let stopReason = '';
     while (settings.enabled) {
       checkStop();
@@ -1096,6 +1098,23 @@ async function runRounds(
         const progressed = planSig !== planSigAtRoundStart
           || isSubstantiveRound(roundMsgs, all.slice(0, roundStartIdx), snapshot().members);
         stalls = progressed ? 0 : stalls + 1;
+        /*
+         * 空转判据：一整轮没有任何工具证据，也没有让计划前进一步 —— 这一轮是纯推演。
+         *
+         * 真实发生过的样子（2026-11-08 的一场群）：七个成员连续十几轮讨论"项目在哪个目录"、
+         * "MXP 是什么"，每轮都写得很长、很正式，但没有一条 file:line、没有一个命令输出。
+         * `stallRounds` 默认 0（有意如此：轮级门限会误杀"正在验证"的轮次），于是没人叫停。
+         *
+         * 这条和它互补而不是重复：`stallRounds` 看"有没有实质产出"，这里看"有没有证据"。
+         * 模型可以把话说得更像产出，但不能凭空造出一条 grep 结果 —— 所以证据是更难伪造的那个信号。
+         */
+        const roundHasEvidence = roundMsgs.some((m) => m.content.includes('·证据〕'));
+        emptyRounds = roundHasEvidence || planSig !== planSigAtRoundStart ? 0 : emptyRounds + 1;
+        // 显式配了 SHE_CLUSTER_AUTO_STALL 的人，用他自己那条判据与文案（老行为不变）。
+        if (emptyRounds >= 2 && settings.stallRounds <= 0) {
+          stopReason = `连续 ${emptyRounds} 轮没有任何工具证据（都在推演）——先让成员去查，再继续讨论`;
+          break;
+        }
         /*
          * 默认不停（stallRounds<=0）。判断"有没有进展"是模型自己的事，轮级门限只会把
          * "正在验证、还没出结果"的那几轮掐掉。显式设了 SHE_CLUSTER_AUTO_STALL>0 才按老规矩。

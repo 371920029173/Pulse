@@ -268,6 +268,29 @@ const work = (i: number) => OUTPUTS[(i - 1) % OUTPUTS.length];
    * 这条判据针对的是真实发生过的浪费——同一件事被三个人各查一遍，或者三个人都没查，
    * 因为"谁查到了什么"只散落在几千字的聊天记录里。
    */
+  /*
+   * 空转判据：连续两轮"只有推演、没有一条工具证据"就叫停。
+   *
+   * 真实事故是 2026-11-08 的一场群：七个成员十几轮讨论"项目在哪个目录"，每轮都写得很长很正式，
+   * 但没有一条 file:line、没有一个命令输出，而 stallRounds 默认 0 所以没人喊停。
+   * 这条判据看的是"有没有证据"——比"写得像不像产出"难伪造得多。
+   */
+  it('连续两轮零工具证据就停（不靠 stallRounds）', async () => {
+    const { store, roomId, config } = setup();
+    const calls: Call[] = [];
+    const room = await runClusterWave({
+      config, store, roomId, goal: '看看这个项目',
+      providerFactory: fakeFactory((c) => {
+        if (c.name === '领导') return { content: '裁决：@研发 继续把方案写细一点，@审查 跟上。' };
+        // 长、正式、像产出，但没有任何工具调用 —— 就是空转的样子。
+        return { content: `${c.name}：我建议从三个方向推进，第一是边界，第二是接口，第三是验收口径，`.repeat(4) };
+      }, calls),
+    });
+    const sys = room.messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
+    assert.match(sys, /没有任何工具证据/);
+    assert.ok(calls.filter((c) => c.name === '研发').length <= 3, '不该一路转到上限');
+  });
+
   it('证据板：一个人查到的，后面的人看得到（谁 / 用什么 / 查到了什么）', async () => {
     const { store, roomId, config } = setup();
     (config as unknown as { sandbox: unknown }).sandbox = { allowAllCommands: false };
