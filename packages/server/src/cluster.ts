@@ -1089,6 +1089,17 @@ async function runRounds(
      * 解析放在领导说完之后、并行开始之前，读的是刚写进去的那条消息。
      */
     let assignments = new Map<string, string>();
+    /*
+     * 没被分到的 work 座位这一轮不说话。
+     *
+     * 依据是那场群的原样：领导写清了"@研发1 做适配层"，但并行阶段每个 work 座位都会被叫起来，
+     * 于是没被分到的人照样写出一份完整方案——三份方案互相不兼容，还要再花一轮对齐。
+     * 领导既然点了名，没被点到的人在这一轮就是冗余的；跳过是确定性的，不靠模型自觉。
+     *
+     * 两条边界：① 一个人都没分到时不跳（否则整波没人干活）；② 只跳 work 座位——
+     * 审查必须看到全部产出，领导要汇总，跳过他们会丢东西。
+     */
+    let skippedWork: ClusterMember[] = [];
     if (lead) {
       await speak(lead, '拆解与分工');
       const said = [...snapshot().messages].reverse().find((m) => m.role === lead.id);
@@ -1098,6 +1109,9 @@ async function runRounds(
           snapshot().members.filter((m) => m.id !== lead.id).map((m) => m.name),
         );
         assignmentsRef.map = assignments;
+        if (assignments.size) {
+          skippedWork = membersOf('work').filter((m) => !assignments.has(m.name));
+        }
         if (assignments.size) {
           /*
            * 分工落成一条**追加的系统消息**，不是塞进每个人的提示里。
@@ -1112,6 +1126,9 @@ async function runRounds(
             content: [
               '【系统·分工】领导这一轮的分工（只做自己那一块，不要重写别人的）：',
               ...[...assignments].map(([n, t]) => `- ${n} → ${t}`),
+              ...(skippedWork.length
+                ? [`- （这轮没被分到、先不说话：${skippedWork.map((m) => m.name).join('、')}）`]
+                : []),
             ].join('\n'),
           });
           opts.onEvent?.({
@@ -1123,7 +1140,7 @@ async function runRounds(
       }
     }
 
-    await runParallel(membersOf('work'), '并行产出');
+    await runParallel(membersOf('work').filter((m) => !skippedWork.some((sk) => sk.id === m.id)), '并行产出');
 
     /*
      * The independent check runs BETWEEN the waves, and it is not a speaker.

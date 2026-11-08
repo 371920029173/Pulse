@@ -291,6 +291,33 @@ const work = (i: number) => OUTPUTS[(i - 1) % OUTPUTS.length];
     assert.ok(calls.filter((c) => c.name === '研发').length <= 3, '不该一路转到上限');
   });
 
+  /*
+   * 多座位去重：领导点了名，没被点到的人这一轮不说话。
+   *
+   * 依据是真群里的原样——领导写清 "@研发1 做适配层"，但每个 work 座位都被叫起来，
+   * 于是没被分到的人照样写出完整方案，三份互相不兼容，还要再花一轮对齐。
+   */
+  it('多座位去重：没被分到的 work 座位这一轮不说话', async () => {
+    const { store, roomId, config } = setup({ leader: 1, eng: 2, review: 1 });
+    const work = store.get(roomId)!.members.filter((m) => m.phase === 'work').map((m) => m.name);
+    assert.equal(work.length, 2, '这个用例需要两个 work 座位');
+    const calls: Call[] = [];
+    const room = await runClusterWave({
+      config, store, roomId, goal: 'x',
+      providerFactory: fakeFactory((c) => {
+        if (c.phase === '拆解与分工') return { content: `@${work[0]} 做A` };
+        if (c.phase === '汇总与下一步') return { content: '【收工】' };
+        return { content: `${c.name} 完成` };
+      }, calls),
+    });
+    const spoken = new Set(calls.map((c) => c.name));
+    assert.ok(spoken.has(work[0]), '被分到的人要发言');
+    assert.ok(!spoken.has(work[1]), '没被分到的人这一轮不该发言');
+    const sys = room.messages.find((m) => m.role === 'system' && m.content.includes('先不说话'));
+    assert.ok(sys, '分工消息要写明谁这轮不说话');
+    assert.ok(sys!.content.includes(work[1]!), '分工消息要点名没被分到的那个人');
+  });
+
   it('证据板：一个人查到的，后面的人看得到（谁 / 用什么 / 查到了什么）', async () => {
     const { store, roomId, config } = setup();
     (config as unknown as { sandbox: unknown }).sandbox = { allowAllCommands: false };
