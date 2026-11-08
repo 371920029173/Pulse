@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { LLMMessage, LLMProvider, SheConfig, StreamChunk, ToolDefinition } from '@she/shared';
 import { PlanStore } from '@she/agent-runtime';
-import { ClusterStore, buildDefaultRoles, runClusterWave, stopClusterRun } from '../cluster.js';
+import { ClusterStore, buildDefaultRoles, parseAssignments, runClusterWave, stopClusterRun } from '../cluster.js';
 import {
   clusterAutoSettings,
   createGroupPlanTools,
@@ -315,6 +315,42 @@ const work = (i: number) => OUTPUTS[(i - 1) % OUTPUTS.length];
     assert.match(review!.user, /本轮已有的证据/, '后面的成员必须拿到证据板');
     assert.match(review!.user, /研发 用 fs_list/, '证据板要写清谁用什么查到了什么');
   });
+
+describe('领导分工（parseAssignments）', () => {
+  it('把 @名字 后面的任务切给对应的人，不把下一句带进来', () => {
+    const m = parseAssignments('裁决：@研发1 做适配层。@研发2 做数据流，@审查 出验收口径。', ['研发1', '研发2', '审查']);
+    assert.equal(m.get('研发1'), '做适配层。');
+    assert.equal(m.get('研发2'), '做数据流，');
+    assert.equal(m.get('审查'), '出验收口径。');
+  });
+
+  it('【关键】长名字优先：@研发1 不会被 @研发 抢走', () => {
+    const m = parseAssignments('@研发1 做适配层 @研发 其余人待命', ['研发', '研发1']);
+    assert.equal(m.get('研发1'), '做适配层');
+    assert.equal(m.get('研发'), '其余人待命');
+  });
+
+  it('没点名的返回空表，不猜', () => {
+    assert.equal(parseAssignments('大家各自看看吧。', ['研发1', '研发2']).size, 0);
+  });
+
+  it('分工落成一条追加的系统消息（全群可见，不塞进提示，前缀缓存不破）', async () => {
+    const { store, roomId, config } = setup();
+    const calls: Call[] = [];
+    const room = await runClusterWave({
+      config, store, roomId, goal: 'x',
+      providerFactory: fakeFactory((c) => {
+        if (c.phase === '拆解与分工') return { content: '分工：@研发 做A；@审查 复核B。' };
+        if (c.phase === '汇总与下一步') return { content: '【收工】' };
+        return { content: `${c.name} 做完了。` };
+      }, calls),
+    });
+    const sys = room.messages.find((m) => m.role === 'system' && m.content.includes('【系统·分工】'));
+    assert.ok(sys, '必须有分工消息');
+    assert.match(sys!.content, /- 研发 → 做A；/);
+    assert.match(sys!.content, /- 审查 → 复核B。/);
+  });
+});
 
 describe('runClusterWave automation', () => {
   it('continues after the leader assigns work, only with the assignee, until 【收工】 — append-only', async () => {

@@ -632,6 +632,44 @@ export function createClusterReadTools(
   }
 }
 
+
+/**
+ * 从领导的发言里读出「谁被分到哪一块」。
+ *
+ * 为什么需要：并行阶段的成员原本拿到的是**同一句**"完成本阶段发言"，于是三个研发各写一份
+ * 完整方案——接口草案互相不兼容、三个人抢同一个 owner（2026-11-08 那场群的原样）。领导明明
+ * 在群里写清了 "@研发2 做适配层，@研发1 转数据流"，但代码没读这句话，成员也各按自己的理解开工。
+ *
+ * 解析刻意简单：`@名字` 后面到下一个 `@` 或换行为止，最多 200 字。宁可切得粗，也不要
+ * 搞一个会猜错的解析器 —— 派错的代价比"没派到"大：没派到时成员会自己收敛，派错了会认真做错事。
+ */
+export function parseAssignments(text: string, names: string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!text) return out;
+  // 名字长的先匹配，免得 "@研发" 抢在 "@研发1" 前面把任务切走。
+  const ordered = [...names].sort((a, b) => b.length - a.length);
+  for (const name of ordered) {
+    /*
+     * 边界校验：`@研发` 不能匹配到 `@研发1` 的前缀。
+     *
+     * 这是判据当场抓到的真 bug：先按 indexOf 取 '@研发'，把 '@研发1 做适配层' 切成了
+     * 「1 做适配层」分给了研发，研发1 反倒什么都没拿到。名字后面紧跟字母/数字/下划线就算更长的名字，
+     * 直接跳过这一处，继续找下一个。
+     */
+    let at = -1;
+    for (let i = text.indexOf(`@${name}`); i >= 0; i = text.indexOf(`@${name}`, i + 1)) {
+      const next = text[i + name.length + 1] ?? '';
+      if (!/[A-Za-z0-9_]/.test(next)) { at = i; break; }
+    }
+    if (at < 0) continue;
+    const rest = text.slice(at + name.length + 1);
+    const stop = rest.search(/\n|@/);
+    const task = (stop >= 0 ? rest.slice(0, stop) : rest).replace(/^[\s：:，,、-]+/, '').trim().slice(0, 200);
+    if (task) out.set(name, task);
+  }
+  return out;
+}
+
 /** Plan tool calls one member may make in one turn before it has to speak. */
 const MAX_PLAN_TOOL_STEPS = 6;
 
@@ -908,6 +946,8 @@ async function runRounds(
   const readTools = createClusterReadTools(opts.config, opts.kbTools);
   /* 整轮共享的证据板：并行成员同时往里写，后来的成员（含自动续跑轮）会看到前面查到的。 */
   const evidence: Array<{ who: string; tool: string; summary: string }> = [];
+  /* 领导这一轮的分工（名字 → 任务）。用 ref 是因为 runParallel 定义在领导发言之前。 */
+  const assignmentsRef: { map: Map<string, string> } = { map: new Map() };
 
   opts.store.reloadMemberSkills(opts.config.workspace.root, opts.roomId);
   opts.store.setStatus(opts.roomId, 'running');
@@ -1041,8 +1081,44 @@ async function runRounds(
     // ── 1. lead phase (first lead member splits the work) ──
     const leads = membersOf('lead');
     const lead = leads[0];
+    /*
+     * 领导的分工必须变成每个成员手上的"这一块"，而不是一句大家都看到的公告。
+     *
+     * 解析放在领导说完之后、并行开始之前，读的是刚写进去的那条消息。
+     */
+    let assignments = new Map<string, string>();
     if (lead) {
       await speak(lead, '拆解与分工');
+      const said = [...snapshot().messages].reverse().find((m) => m.role === lead.id);
+      if (said) {
+        assignments = parseAssignments(
+          said.content,
+          snapshot().members.filter((m) => m.id !== lead.id).map((m) => m.name),
+        );
+        assignmentsRef.map = assignments;
+        if (assignments.size) {
+          /*
+           * 分工落成一条**追加的系统消息**，不是塞进每个人的提示里。
+           *
+           * 提示必须逐字节可续（前缀缓存），所以每轮变化的内容只能追加、不能插在中间 ——
+           * 塞进提示的做法一上来就把「第二次请求以第一次为前缀」这条判据打红了。做成一条消息
+           * 反而更好：它与别人的发言同处一条时间线，谁被分到什么，全群看得到、回看得见。
+           */
+          opts.store.append(opts.roomId, {
+            role: 'system',
+            name: '系统',
+            content: [
+              '【系统·分工】领导这一轮的分工（只做自己那一块，不要重写别人的）：',
+              ...[...assignments].map(([n, t]) => `- ${n} → ${t}`),
+            ].join('\n'),
+          });
+          opts.onEvent?.({
+            type: 'status',
+            content: `分工：${[...assignments].map(([n, t]) => `${n}→${t.slice(0, 18)}`).join(' / ')}`,
+            phase: '拆解与分工',
+          } as any);
+        }
+      }
     }
 
     await runParallel(membersOf('work'), '并行产出');
