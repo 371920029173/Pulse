@@ -262,6 +262,37 @@ const OUTPUTS = [
 ];
 const work = (i: number) => OUTPUTS[(i - 1) % OUTPUTS.length];
 
+  /*
+   * 证据板：一个成员查到的东西，后面的成员在提示里看得到。
+   *
+   * 这条判据针对的是真实发生过的浪费——同一件事被三个人各查一遍，或者三个人都没查，
+   * 因为"谁查到了什么"只散落在几千字的聊天记录里。
+   */
+  it('证据板：一个人查到的，后面的人看得到（谁 / 用什么 / 查到了什么）', async () => {
+    const { store, roomId, config } = setup();
+    (config as unknown as { sandbox: unknown }).sandbox = { allowAllCommands: false };
+    const calls: Call[] = [];
+    await runClusterWave({
+      config, store, roomId, goal: '看看这个项目',
+      providerFactory: fakeFactory((c, n, msgs) => {
+        if (c.name === '研发') {
+          if (msgs.length === 2) {
+            return {
+              content: '',
+              tool_calls: [{ id: 'c1', type: 'function', function: { name: 'fs_list', arguments: '{"path":"."}' } }],
+            } as Partial<LLMMessage>;
+          }
+          return { content: '目录已列，见证据。' };
+        }
+        return { content: `${c.name}：收到。` };
+      }, calls),
+    });
+    const review = calls.find((c) => c.name === '审查');
+    assert.ok(review, '审查必须发过言');
+    assert.match(review!.user, /本轮已有的证据/, '后面的成员必须拿到证据板');
+    assert.match(review!.user, /研发 用 fs_list/, '证据板要写清谁用什么查到了什么');
+  });
+
 describe('runClusterWave automation', () => {
   it('continues after the leader assigns work, only with the assignee, until 【收工】 — append-only', async () => {
     const { store, roomId, config } = setup();

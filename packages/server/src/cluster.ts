@@ -648,10 +648,18 @@ async function memberSpeak(opts: {
   planTools?: ReturnType<typeof createGroupPlanTools>;
   /** 只读工具集（读文件 / 列目录 / grep / 只读命令 / KB / 地图）。见 createClusterReadTools。 */
   readTools?: ReturnType<typeof createClusterReadTools>;
+  /**
+   * 本轮已经查到的证据（整轮共享，按查到顺序追加）。
+   *
+   * 为什么不是"再贴一遍聊天记录"：聊天记录里工具输出混在一大段发言中间，后面的成员既不会逐条读，
+   * 也不知道哪条已经查过 —— 于是同一件事被三个人各查一遍，或者三个人都没查。一张只有
+   * 「谁 / 用什么 / 查到了什么」的表，才能让"已经知道"变成事实而不是运气。
+   */
+  evidence?: Array<{ who: string; tool: string; summary: string }>;
   signal?: AbortSignal;
   providerFactory?: (config: SheConfig) => LLMProvider;
 }): Promise<ClusterMessage> {
-  const { config, room, member, userGoal, phase, parallelGroup, store, onEvent, planTools, readTools, signal } = opts;
+  const { config, room, member, userGoal, phase, parallelGroup, store, onEvent, planTools, readTools, evidence, signal } = opts;
   const provider = (opts.providerFactory ?? createProvider)(config);
   const roster = room.members
     .map((m) => `- ${m.name}（${m.title}，阶段 ${m.phase}）${m.id === member.id ? ' ← 这是你' : ''}`)
@@ -697,11 +705,21 @@ ${readTools?.definitions.length ? '- 读文件用 fs_read / fs_list，找东西�
 ## 角色 skill
 ${member.skill}`;
 
+  /*
+   * 证据板放在提示里而不是只在聊天记录里：它按「谁 / 用什么 / 查到了什么」三列组织，
+   * 后来的人一眼看到"这条已经查过"，比在几千字发言里翻找可靠得多。
+   */
+  const evidenceBoard = (evidence ?? []).length
+    ? `\n\n## 本轮已有的证据（别人查到的；同样的事不要重查，除非有理由怀疑它）\n${
+      (evidence ?? []).slice(-40).map((e) => `- ${e.who} 用 ${e.tool}：${e.summary}`).join('\n')
+    }`
+    : '';
+
   const user = `用户总目标：
 ${userGoal}
 
 ## 最近群消息
-${transcriptFor(room)}
+${transcriptFor(room)}${evidenceBoard}
 
 请以「${member.name}」身份完成本阶段发言。`;
 
@@ -742,6 +760,10 @@ ${transcriptFor(room)}
           ? await planTools!.execute(call.function.name, args)
           : await readTools!.execute(call.function.name, args);
         messages.push({ role: 'tool', content: out, tool_call_id: call.id });
+        if (!isPlan) {
+          const oneLine = out.trim().replace(/\s+/g, ' ').slice(0, 220);
+          evidence?.push({ who: member.name, tool: call.function.name, summary: oneLine });
+        }
         if (call.function.name !== 'plan_get' && !isPlan) toolNotes.push(`〔${call.function.name}·证据〕${out.trim().slice(0, 400)}`);
         else if (call.function.name !== 'plan_get') toolNotes.push(`〔${call.function.name}〕${out.trim().slice(0, 800)}`);
         onEvent?.({ type: 'status', content: `${member.name} ${call.function.name}`, member: member.id, phase } as any);
@@ -884,6 +906,8 @@ async function runRounds(
    * 共享一份也让"同一轮里谁能看到什么"只有一个答案。
    */
   const readTools = createClusterReadTools(opts.config, opts.kbTools);
+  /* 整轮共享的证据板：并行成员同时往里写，后来的成员（含自动续跑轮）会看到前面查到的。 */
+  const evidence: Array<{ who: string; tool: string; summary: string }> = [];
 
   opts.store.reloadMemberSkills(opts.config.workspace.root, opts.roomId);
   opts.store.setStatus(opts.roomId, 'running');
@@ -931,6 +955,7 @@ async function runRounds(
         onEvent: opts.onEvent,
         planTools,
         readTools,
+        evidence,
         signal,
         providerFactory: opts.providerFactory,
       });
@@ -977,6 +1002,8 @@ async function runRounds(
           store: opts.store,
           onEvent: opts.onEvent,
           planTools,
+          readTools,
+          evidence,
           signal,
           providerFactory: opts.providerFactory,
         }),
