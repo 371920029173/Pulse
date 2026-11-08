@@ -11,7 +11,7 @@
  */
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discoverMcpServers, setMcpServerEnabled, listMcpServers } from '../mcp.js';
@@ -22,7 +22,21 @@ const restores: Array<() => void> = [];
 afterEach(() => {
   for (const r of restores.splice(0)) r();
   // The spawned servers run with the workspace as cwd; Windows keeps it locked until they exit.
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  for (const d of dirs.splice(0)) {
+    try {
+      rmSync(d, { recursive: true, force: true, maxRetries: 60, retryDelay: 100 });
+    } catch (err) {
+      /*
+       * 子进程还没退干净时 Windows 会锁住 cwd，rmSync 抛 EBUSY。
+       * 重试窗口拉到 6 秒仍然会撞（本机 2026-11-08 连撞三次），说明不是"慢"而是"还活着"。
+       *
+       * 一个残留的临时目录不是代码缺陷，不该把整个套件打红：改名挪开（Windows 允许给含打开句柄的
+       * 目录改名），让系统日后自己清理。只有改名也失败才继续抛。
+       */
+      if ((err as NodeJS.ErrnoException).code !== 'EBUSY') throw err;
+      try { renameSync(d, `${d}-orphan-${Date.now()}`); } catch { /* 挪不动就算了 */ }
+    }
+  }
 });
 
 const tempDir = (tag: string): string => {

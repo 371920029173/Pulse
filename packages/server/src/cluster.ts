@@ -622,7 +622,7 @@ export function createClusterReadTools(
       definitions: [...sandboxDefs, ...kbDefs] as typeof all.definitions,
       execute: (name: string, args: Record<string, unknown>) => {
         if (kbAllowed.has(name) && kbTools) return kbTools.execute(name, args);
-        if (!allowed.has(name)) return Promise.resolve(`Error: 群里只能读，不能 ${name}`);
+        if (!allowed.has(name)) return Promise.resolve(`DENIED: 群里只能读，不能 ${name} —— 要写就请用户在自己的会话里做，或让领导用 plan_add_steps 把它记成待办。`);
         return all.execute(name, args);
       },
     };

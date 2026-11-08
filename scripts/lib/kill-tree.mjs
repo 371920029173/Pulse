@@ -44,6 +44,8 @@ const CRITICAL_IMAGES = new Set([
 
 /** 进程的映像名（小写）；查不到返回空串。 */
 function imageNameOf(pid) {
+  // tasklist 只在 Windows 上存在；POSIX 侧没有"映像名"这个概念，交给 process.kill 那条路。
+  if (!IS_WINDOWS) return '';
   const out = spawnSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true });
   const text = String(out.stdout ?? '').trim();
   if (!text || text.startsWith('INFO:')) return '';
@@ -61,19 +63,17 @@ function imageNameOf(pid) {
  */
 export function killTree(pid) {
   if (!pid) return true;
+  /*
+   * 先认人，再动手：PID 会被复用，直接 taskkill 等于闭着眼睛按下扳机。
+   *
+   * 只在**确证**是系统进程时才拒杀：第一版写成"查不到映像名就当它已经不在"（return true），
+   * 代价是孤儿服务不再被回收 —— packages/server 的 mcp-optin 测试当场红了
+   * （EBUSY: rmdir …\she-mcp-optin-ws-…，子进程占着 cwd）。正确口径：
+   * **能被证明是关键进程 → 拒；证不出来 → 按老办法杀**。蓝屏要防的是 svchost 这一类，
+   * 而它们在 tasklist 里永远是可见的。
+   */
   if (IS_WINDOWS) {
     // /T includes the tree, /F forces it. Errors (already gone) are not interesting.
-    /*
-     * 先认人，再动手：PID 会被复用，直接 taskkill 等于闭着眼睛按下扳机。
-     */
-    /*
-     * 只在**确证**是系统进程时才拒杀。
-     *
-     * 第一版写成"查不到映像名就当它已经不在"（return true），代价是孤儿服务不再被回收 ——
-     * packages/server 的 mcp-optin 测试当场红了（EBUSY: rmdir …\she-mcp-optin-ws-…，子进程占着 cwd）。
-     * 正确口径：**能被证明是关键进程 → 拒；证不出来 → 按老办法杀**。
-     * 蓝屏要防的是 svchost 这一类，而它们在 tasklist 里永远是可见的。
-     */
     const image = imageNameOf(pid);
     if (CRITICAL_IMAGES.has(image)) return false;
     spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
