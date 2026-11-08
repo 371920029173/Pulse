@@ -330,6 +330,12 @@ describe('领导分工（parseAssignments）', () => {
     assert.equal(m.get('研发'), '其余人待命');
   });
 
+  it('分工文本去掉首尾引号/括号（真机跑出来过 「研发→\" 抢在」）', () => {
+    const m = parseAssignments('@研发 "抢在这块，别动别人的"；@审查 「核对白名单」', ['研发', '审查']);
+    assert.equal(m.get('研发'), '抢在这块，别动别人的');
+    assert.equal(m.get('审查'), '「核对白名单」'.replace(/^「|」$/g, ''));
+  });
+
   it('没点名的返回空表，不猜', () => {
     assert.equal(parseAssignments('大家各自看看吧。', ['研发1', '研发2']).size, 0);
   });
@@ -347,7 +353,8 @@ describe('领导分工（parseAssignments）', () => {
     });
     const sys = room.messages.find((m) => m.role === 'system' && m.content.includes('【系统·分工】'));
     assert.ok(sys, '必须有分工消息');
-    assert.match(sys!.content, /- 研发 → 做A；/);
+    // 分号是任务边界，所以任务文本里不会带上它（分工消息里换了行，更清楚）
+    assert.match(sys!.content, /- 研发 → 做A\n/);
     assert.match(sys!.content, /- 审查 → 复核B。/);
   });
 });

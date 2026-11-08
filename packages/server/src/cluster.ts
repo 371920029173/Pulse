@@ -663,8 +663,10 @@ export function parseAssignments(text: string, names: string[]): Map<string, str
     }
     if (at < 0) continue;
     const rest = text.slice(at + name.length + 1);
-    const stop = rest.search(/\n|@/);
-    const task = (stop >= 0 ? rest.slice(0, stop) : rest).replace(/^[\s：:，,、-]+/, '').trim().slice(0, 200);
+    // 分号也算任务结束：@研发 "抢在这块"；@审查 … —— 真机里就是被这个全角分号切坏的。
+    const stop = rest.search(/\n|@|[；;]/);
+    // 引号/括号也要吃掉：真机跑出来过「研发→" 抢在」——领导写的是 @研发"抢在…"，引号被当成了任务开头。
+    const task = (stop >= 0 ? rest.slice(0, stop) : rest).replace(/^[\s：:，,、\-“”"'「」【】]+/, '').replace(/[“”"'」】]+$/, '').trim().slice(0, 200);
     if (task) out.set(name, task);
   }
   return out;
