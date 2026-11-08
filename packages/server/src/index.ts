@@ -15,7 +15,7 @@ import { KBStore, GroupKBEngine, mergeKnowledgeBases, activationReport } from '@
 import type { KBMemoryPatch } from '@she/kb';
 import { resolveWorkspaceKbPath, writeKbLink, clearKbLink, copyKbFile, readKbLink } from './kb-link.js';
 import { SandboxShell, createTools, ConfirmTicketStore, describeIsolation, isolationNotice } from '@she/sandbox';
-import { Agent, TurnInProgressError, isSafeSessionId, readSkillProfile, writeSkillProfile, guardrailPolicy, summariseFindings, composeHandoffPrompt, shouldIsolate, readChildProgress, formatTimeoutReport, resolveSubagentTimeoutMs, resolveSubagentLlm, armSubagentWrapUp, selectHarvestNotes, allocateContext, pricingConfigured, pricingNote, workspaceStateFile } from '@she/agent-runtime';
+import { Agent, TurnInProgressError, createKBTools, isSafeSessionId, readSkillProfile, writeSkillProfile, guardrailPolicy, summariseFindings, composeHandoffPrompt, shouldIsolate, readChildProgress, formatTimeoutReport, resolveSubagentTimeoutMs, resolveSubagentLlm, armSubagentWrapUp, selectHarvestNotes, allocateContext, pricingConfigured, pricingNote, workspaceStateFile } from '@she/agent-runtime';
 import type { SubagentRunner, SubagentResult, SubagentKbHarvest, UsageLike } from '@she/agent-runtime';
 import {
   PlanStore,
@@ -7409,6 +7409,11 @@ router.post('/api/sessions/:id/move', async (req, res, params) => {
       body.stream === true ||
       ((req.headers.accept || '').includes('text/event-stream') && body.stream !== false);
 
+    /*
+     * 群能不能查库，是"空转 vs 有据"的分水岭：没有 kb_query 时，成员问"我们以前做过吗"
+     * 只能互相复述猜测。工具集在这里建一次，整轮共享；写操作由 cluster.ts 白名单挡掉。
+     */
+    const groupKbTools = engine ? createKBTools(engine) : undefined;
     if (wantStream) {
       startSSE(res);
       try {
@@ -7417,6 +7422,7 @@ router.post('/api/sessions/:id/move', async (req, res, params) => {
           store: roomStore,
           roomId: params.id,
           goal,
+          kbTools: groupKbTools,
           onEvent: (ev) => sendSSEEvent(res, ev),
         });
         sendSSEEvent(res, { type: 'room', room });
@@ -7434,6 +7440,7 @@ router.post('/api/sessions/:id/move', async (req, res, params) => {
       store: roomStore,
       roomId: params.id,
       goal,
+      kbTools: groupKbTools,
     });
     sendJSON(res, room);
   });

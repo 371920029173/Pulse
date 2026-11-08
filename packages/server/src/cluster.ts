@@ -589,9 +589,22 @@ export function renderClaimAudit(findings: RoomClaimFinding[]): string {
  */
 export const CLUSTER_READ_TOOLS = ['fs_read', 'fs_list', 'grep', 'shell', 'map_whereis', 'map_lookup'] as const;
 
-export function createClusterReadTools(config: SheConfig) {
+/**
+ * 群能查知识库，但**不能改**。
+ *
+ * 为什么值得给：群里最常见的空转是"我们以前做过这个吗""有没有既有结论"。没有检索能力时，
+ * 七个成员只能互相复述自己的猜测；有了 kb_query，一句查证就能顶掉一整轮推演。
+ * 为什么只读三件：群里没有评审——写节点要么当场正确、要么留一条没人认领的错记忆。
+ */
+export const CLUSTER_KB_TOOLS = ['kb_query', 'kb_get', 'kb_groups'] as const;
+
+export function createClusterReadTools(
+  config: SheConfig,
+  /** 主进程已经建好的 KB 工具集（见 createKBTools）。不传就只有沙箱那几件。 */
+  kbTools?: { definitions: Array<{ name: string }>; execute: (name: string, args: Record<string, unknown>) => Promise<string> },
+) {
   const root = config.workspace.root;
-  const allowed = new Set<string>(CLUSTER_READ_TOOLS);
+  const allowed = new Set<string>([...CLUSTER_READ_TOOLS, ...CLUSTER_KB_TOOLS]);
   /*
    * 构造失败不拖垮整轮：没有工具是"退回旧行为"，抛出去是"群直接不工作"。
    * 测试里传的是最小配置（没有 kb / sandbox），线上缺配置同样该降级而不是炸。
@@ -602,9 +615,13 @@ export function createClusterReadTools(config: SheConfig) {
       allowAllCommands: false,
       kbDbPath: config.kb?.dbPath,
     });
+    const kbAllowed = new Set<string>(CLUSTER_KB_TOOLS);
+    const kbDefs = (kbTools?.definitions ?? []).filter((d) => kbAllowed.has(d.name));
+    const sandboxDefs = all.definitions.filter((d) => allowed.has(d.name));
     return {
-      definitions: all.definitions.filter((d) => allowed.has(d.name)),
+      definitions: [...sandboxDefs, ...kbDefs] as typeof all.definitions,
       execute: (name: string, args: Record<string, unknown>) => {
+        if (kbAllowed.has(name) && kbTools) return kbTools.execute(name, args);
         if (!allowed.has(name)) return Promise.resolve(`Error: 群里只能读，不能 ${name}`);
         return all.execute(name, args);
       },
@@ -820,6 +837,8 @@ export async function runClusterWave(opts: {
   signal?: AbortSignal;
   /** Test seam: build the model client. */
   providerFactory?: (config: SheConfig) => LLMProvider;
+  /** 只读知识库工具（主进程建好的那套，群里只放 kb_query / kb_get / kb_groups）。 */
+  kbTools?: { definitions: Array<{ name: string }>; execute: (name: string, args: Record<string, unknown>) => Promise<string> };
 }): Promise<ClusterRoom> {
   const room = opts.store.get(opts.roomId);
   if (!room) throw new Error('room not found');
@@ -864,7 +883,7 @@ async function runRounds(
    * 每次发言都 new 一个 SandboxShell 会重复做路径校验与保护登记，而它们对同一轮是同一份配置；
    * 共享一份也让"同一轮里谁能看到什么"只有一个答案。
    */
-  const readTools = createClusterReadTools(opts.config);
+  const readTools = createClusterReadTools(opts.config, opts.kbTools);
 
   opts.store.reloadMemberSkills(opts.config.workspace.root, opts.roomId);
   opts.store.setStatus(opts.roomId, 'running');
