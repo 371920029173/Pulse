@@ -219,3 +219,5 @@ node scripts/rebuild-transcript.mjs <工作区> <会话 id> [--all]
 - 每个会话各自一棵树（不跨 chat 同步）；
 - 坏树文件被隔离而不是被当成空；
 - `done` 无证据会在渲染里标出来。
+
+花钱的评测与探针：`pnpm group:probe`（真模型跑一次讨论群，量轮次 / 带工具证据的发言 / 编造条数；没有 key 时 SKIP，退出码 2）。它不在 `check:offline` 里——门禁必须免费。

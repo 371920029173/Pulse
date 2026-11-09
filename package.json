@@ -92,7 +92,8 @@
     "gh": "node scripts/github.mjs",
     "check:recall": "node scripts/recall-check.mjs",
     "check:maprecall": "node scripts/map-recall-check.mjs",
-    "check:tree": "node scripts/tree-check.mjs"
+    "check:tree": "node scripts/tree-check.mjs",
+    "group:probe": "node scripts/group-probe.mjs"
   },
   "engines": {
     "node": ">=20"
