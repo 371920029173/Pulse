@@ -7,6 +7,7 @@
  *   node scripts/group-probe.mjs                      # 默认代码类目标
  *   node scripts/group-probe.mjs --goal "…"           # 自定义目标
  *   node scripts/group-probe.mjs --max-rounds 2       # 自动续跑上限
+ *   node scripts/group-probe.mjs --eng 2              # 两个 work 座位（会先跑一轮勘察）
  *
  * 退出码：0 = 合格（有证据、无编造、自己停了）；1 = 不合格；2 = 没有 key（不是失败）。
  *
@@ -29,6 +30,8 @@ const goal = argOf('--goal') ?? [
   '讨论群的成员（群聊里发言的那些角色）现在能用哪些工具？由哪个函数决定？给 file:line。',
 ].join('\n');
 const maxRounds = argOf('--max-rounds') ?? process.env.SHE_CLUSTER_AUTO_MAX ?? '2';
+// work 座位数：>1 才会触发「先勘察再并行」
+const engSeats = Number(argOf('--eng') ?? 1);
 process.env.SHE_CLUSTER_AUTO_MAX = maxRounds;
 
 const config = await loadConfig();
@@ -40,7 +43,7 @@ if (!config.llm.apiKey) {
 const stateDir = mkdtempSync(join(tmpdir(), 'group-probe-'));
 const store = new ClusterStore(stateDir);
 const room = store.create(stateDir, `探针 ${new Date().toISOString().slice(0, 16)}`);
-const roles = buildDefaultRoles(stateDir).map((r) => ({ ...r, count: { leader: 1, eng: 1, review: 1 }[r.key] ?? 0 }));
+const roles = buildDefaultRoles(stateDir).map((r) => ({ ...r, count: { leader: 1, eng: engSeats, review: 1 }[r.key] ?? 0 }));
 store.setRoles(room.id, roles, stateDir);
 
 const started = Date.now();
@@ -50,7 +53,7 @@ const room1 = await runClusterWave({
   roomId: room.id,
   goal,
   onEvent: (ev) => {
-    if (ev.type === 'status' && ev.content) console.log(`· ${String(ev.content).slice(0, 110)}`);
+    if (ev.type === 'status' && ev.content) console.log(`· [${ev.phase ?? '-'}] ${String(ev.content).slice(0, 110)}`);
   },
 });
 

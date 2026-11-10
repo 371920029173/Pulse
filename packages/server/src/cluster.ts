@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createLogger, type SheConfig, type LLMMessage, type StreamChunk } from '@she/shared';
+import { createLogger, type SheConfig, type LLMMessage, type StreamChunk, type ToolDefinition } from '@she/shared';
 import { OpenAIProvider } from '@she/agent-runtime';
 import { AnthropicProvider } from '@she/agent-runtime';
 import type { LLMProvider } from '@she/shared';
@@ -598,6 +598,29 @@ export const CLUSTER_READ_TOOLS = ['fs_read', 'fs_list', 'grep', 'shell', 'map_w
  */
 export const CLUSTER_KB_TOOLS = ['kb_query', 'kb_get', 'kb_groups'] as const;
 
+/**
+ * 群里的「提案」工具。
+ *
+ * 群里没有写权限（没有确认票、没有评审），但这不等于群只能产出散文。真实痛点是：
+ * 一场讨论下来结论很好，却没法变成可执行的东西 —— 得靠人再翻译一遍。
+ *
+ * `propose_change` 把结论变成结构化的三段：改哪个文件、为什么、怎么做。
+ * 它写进群里（一条系统消息），由人或主 agent 去执行；群自己不越权。
+ */
+export const PROPOSE_CHANGE_TOOL = {
+  name: 'propose_change',
+  description: '把一条改动提案写进群：改哪个文件、为什么、怎么做。群里没有写权限，提案是留给人和主 agent 执行的产物。',
+  parameters: {
+    type: 'object',
+    properties: {
+      file: { type: 'string', description: '要改的文件路径（工作区相对路径）' },
+      why: { type: 'string', description: '为什么值得改 —— 证据或现象，一句话' },
+      how: { type: 'string', description: '怎么做 —— 具体到函数或位置，一句话' },
+    },
+    required: ['file', 'why', 'how'],
+  },
+} as const;
+
 export function createClusterReadTools(
   config: SheConfig,
   /** 主进程已经建好的 KB 工具集（见 createKBTools）。不传就只有沙箱那几件。 */
@@ -668,6 +691,34 @@ export function parseAssignments(text: string, names: string[]): Map<string, str
     // 引号/括号也要吃掉：真机跑出来过「研发→" 抢在」——领导写的是 @研发"抢在…"，引号被当成了任务开头。
     const task = (stop >= 0 ? rest.slice(0, stop) : rest).replace(/^[\s：:，,、\-“”"'「」【】]+/, '').replace(/[“”"'」】]+$/, '').trim().slice(0, 200);
     if (task) out.set(name, task);
+  }
+  return out;
+}
+
+
+/**
+ * 找出"两个人查了同一件事"的证据（同一份工具输出出现两次以上）。
+ *
+ * 为什么值得单独做：证据板能让人看到"已经查过什么"，但挡不住并行的人在同一个瞬间各自去查 ——
+ * 快照式并行下他们看不到彼此正在跑。这件事不需要模型判断，算一下就知道：
+ * 同一段输出被两次写进证据板，就是重复劳动。
+ *
+ * 只报事实、不追责：消息里点名"谁和谁查到了同一段内容"，让领导决定要不要合并。
+ */
+export function duplicateEvidence(
+  items: Array<{ who: string; tool: string; summary: string }>,
+): Array<{ whoA: string; whoB: string; tool: string; preview: string }> {
+  const seen = new Map<string, { who: string; tool: string }>();
+  const out: Array<{ whoA: string; whoB: string; tool: string; preview: string }> = [];
+  for (const it of items) {
+    const key = `${it.tool}::${it.summary}`;
+    if (!it.summary) continue;
+    const prev = seen.get(key);
+    if (prev && prev.who !== it.who) {
+      out.push({ whoA: prev.who, whoB: it.who, tool: it.tool, preview: it.summary.slice(0, 80) });
+      continue;
+    }
+    if (!prev) seen.set(key, { who: it.who, tool: it.tool });
   }
   return out;
 }
@@ -743,7 +794,11 @@ ${readTools?.definitions.length ? '- 读文件用 fs_read / fs_list，找东西�
 - 禁止用"应该是""大概"来填一张本该有证据的表。
 
 ## 角色 skill
-${member.skill}`;
+${member.skill}${phase === '勘察' ? `
+
+## 这一轮是勘察（不是写方案）
+只交发现：你查到了什么 —— file:line、命令输出、文件名、函数名。三条以内，每条一行。
+不要写方案、不要给建议、不要复述任务；方案是下一轮的事，而下一轮的人会看到你现在查到的东西。` : ''}`;
 
   /*
    * 证据板放在提示里而不是只在聊天记录里：它按「谁 / 用什么 / 查到了什么」三列组织，
@@ -781,7 +836,11 @@ ${transcriptFor(room)}${evidenceBoard}
       onEvent?.({ ...chunk, member: member.id, name: member.name, phase });
     }
   };
-  const tools = [...(planTools?.definitions ?? []), ...(readTools?.definitions ?? [])];
+  const tools = [
+    ...(planTools?.definitions ?? []),
+    ...(readTools?.definitions ?? []),
+    ...(phase === '勘察' ? [] : [PROPOSE_CHANGE_TOOL as unknown as ToolDefinition]),
+  ];
   const allTools = tools.length ? tools : undefined;
   try {
     let reply = await provider.chat(messages, allTools, onChunk, signal);
@@ -794,6 +853,22 @@ ${transcriptFor(room)}${evidenceBoard}
           args = JSON.parse(call.function.arguments || '{}') as Record<string, unknown>;
         } catch {
           /* malformed arguments: the tool reports what is missing */
+        }
+        if (call.function.name === 'propose_change') {
+          const rec = store.append(room.id, {
+            role: 'system',
+            name: '系统',
+            content: [
+              `【提案·${member.name}】`,
+              `- 文件：${String(args.file ?? '(未给)')}`,
+              `- 为什么：${String(args.why ?? '(未给)')}`,
+              `- 怎么做：${String(args.how ?? '(未给)')}`,
+            ].join('\n'),
+          });
+          messages.push({ role: 'tool', content: '已记录为群提案（系统消息）。', tool_call_id: call.id });
+          onEvent?.({ type: 'status', content: `${member.name} 提了一条改动提案`, member: member.id, phase } as any);
+          void rec;
+          continue;
         }
         const isPlan = (planTools?.definitions ?? []).some((d) => d.name === call.function.name);
         const out = isPlan
@@ -1140,7 +1215,37 @@ async function runRounds(
       }
     }
 
-    await runParallel(membersOf('work').filter((m) => !skippedWork.some((sk) => sk.id === m.id)), '并行产出');
+    const workingMembers = membersOf('work').filter((m) => !skippedWork.some((sk) => sk.id === m.id));
+    /*
+     * 先勘察，再并行出方案。
+     *
+     * 并行波是快照式的：同一波的人看到的是同一个开始状态，谁也看不到别人"这一轮正在写什么"。
+     * 上一版直接进方案波，结果就是三个人各写一份完整方案，彼此不知道对方已经查到/已经决定什么。
+     *
+     * 加一轮勘察（只交发现、不写方案）：这一波结束时证据板已经装满了 file:line 与命令输出，
+     * 方案波的所有人从同一份事实出发。代价是多一轮模型调用，换来的是"方案不再互相不认识"。
+     * 只有一个 work 座位时跳过这一步 —— 没有"别人"可同步。
+     */
+    if (workingMembers.length > 1) {
+      await runParallel(workingMembers, '勘察');
+    }
+    await runParallel(workingMembers, '并行产出');
+    /*
+     * 并行波结束立刻算一次重复：这一波里两个人查到同一段内容，就是在重复劳动。
+     * 不打断、不追责，只把事实写进群里 —— 下一轮的人会看到，领导可以据此合并分工。
+     */
+    const dups = duplicateEvidence(evidence.map((e) => ({ who: e.who, tool: e.tool, summary: e.summary })));
+    if (dups.length) {
+      opts.store.append(opts.roomId, {
+        role: 'system',
+        name: '系统',
+        content: [
+          `【系统·重复取证】这一波里有 ${dups.length} 处重复——两个人查到了同一段内容：`,
+          ...dups.slice(0, 6).map((d) => `- ${d.whoA} 与 ${d.whoB} 都用 ${d.tool} 拿到了「${d.preview}」`),
+          '下一轮其中一个人换一件事做；已经查过的不要再查。',
+        ].join('\n'),
+      });
+    }
 
     /*
      * The independent check runs BETWEEN the waves, and it is not a speaker.
@@ -1263,6 +1368,22 @@ async function runRounds(
     }
     if (stopReason && settings.enabled) {
       opts.onEvent?.({ type: 'status', content: `自动续跑结束：${stopReason}`, phase: '本轮完成' } as any);
+    }
+
+    /*
+     * 收尾把提案汇总成一条清单：提案散在各条系统消息里，人要一条条翻才能知道这群到底提了什么。
+     * 汇总放在最后，既是给用户的交付物，也是下一次讨论的起点。
+     */
+    const props = snapshot().messages.filter((m) => m.role === 'system' && m.content.startsWith('【提案·'));
+    if (props.length) {
+      opts.store.append(opts.roomId, {
+        role: 'system',
+        name: '系统',
+        content: [
+          `【系统·提案清单】这一场共 ${props.length} 条提案（群没有写权限，等主 agent 或人来执行）：`,
+          ...props.map((p) => p.content.split('\n')[0]),
+        ].join('\n'),
+      });
     }
 
     opts.store.setStatus(opts.roomId, 'idle');

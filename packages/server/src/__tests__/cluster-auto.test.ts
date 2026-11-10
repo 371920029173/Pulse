@@ -297,6 +297,51 @@ const work = (i: number) => OUTPUTS[(i - 1) % OUTPUTS.length];
    * 依据是真群里的原样——领导写清 "@研发1 做适配层"，但每个 work 座位都被叫起来，
    * 于是没被分到的人照样写出完整方案，三份互相不兼容，还要再花一轮对齐。
    */
+  /*
+   * 先勘察、再并行：两个 work 座位时，第一波是"勘察"（只交发现），第二波才是"并行产出"。
+   * 快照式并行看不到彼此正在写什么，所以把事实先攒到证据板上，方案波从同一份事实出发。
+   */
+  it('两个 work 座位：先来一轮勘察，再并行出方案', async () => {
+    const { store, roomId, config } = setup({ leader: 1, eng: 2, review: 1 });
+    const calls: Call[] = [];
+    await runClusterWave({
+      config, store, roomId, goal: 'x',
+      providerFactory: fakeFactory((c) => {
+        if (c.phase === '汇总与下一步') return { content: '【收工】' };
+        return { content: `${c.name} 勘察/方案` };
+      }, calls),
+    });
+    const phases = calls.filter((c) => c.phase !== '拆解与分工' && c.phase !== '汇总与下一步').map((c) => c.phase);
+    assert.ok(phases.includes('勘察'), '必须有一轮勘察');
+    assert.ok(phases.indexOf('勘察') < phases.indexOf('并行产出'), '勘察要排在方案波之前');
+    // 勘察波的 system 里必须写清"只交发现，不写方案"
+    const reconCall = calls.find((c) => c.phase === '勘察');
+    assert.ok(reconCall, '勘察轮要真的发生');
+  });
+
+  it('提案：成员能用 propose_change 把结论写成系统消息', async () => {
+    const { store, roomId, config } = setup();
+    const calls: Call[] = [];
+    const room = await runClusterWave({
+      config, store, roomId, goal: 'x',
+      providerFactory: fakeFactory((c, n, msgs) => {
+        if (c.phase === '汇总与下一步') return { content: '【收工】' };
+        if (c.name === '研发' && msgs.length === 2) {
+          return {
+            content: '',
+            tool_calls: [{ id: 'p1', type: 'function', function: { name: 'propose_change', arguments: JSON.stringify({ file: 'packages/server/src/cluster.ts', why: '群里没有写权限', how: '加 propose_change 工具' }) } }],
+          } as Partial<LLMMessage>;
+        }
+        return { content: `${c.name} 完成` };
+      }, calls),
+    });
+    const prop = room.messages.find((m) => m.role === 'system' && m.content.includes('【提案·'));
+    assert.ok(prop, '提案要落成系统消息');
+    assert.match(prop!.content, /文件：packages\/server\/src\/cluster\.ts/);
+    assert.match(prop!.content, /为什么：/);
+    assert.match(prop!.content, /怎么做：/);
+  });
+
   it('多座位去重：没被分到的 work 座位这一轮不说话', async () => {
     const { store, roomId, config } = setup({ leader: 1, eng: 2, review: 1 });
     const work = store.get(roomId)!.members.filter((m) => m.phase === 'work').map((m) => m.name);
