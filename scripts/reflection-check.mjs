@@ -879,7 +879,10 @@ console.log('\n9. 接线与提示词');
   check('批评者的 skill 要求逐条给出处，不接受「应该没问题」',
     /无依据/.test(clusterSrc) && /证据/.test(clusterSrc), null);
   check('独立核对在工作波之后、审查波之前跑（顺序反了就没什么可核对的）',
-    /runParallel\(membersOf\('work'\)[\s\S]{0,1500}?auditRoomClaims[\s\S]{0,1500}?runParallel\(reviewMembers/.test(clusterSrc), null);
+    // 工作波现在先把名单算成 workingMembers（为了「先勘察再并行」能复用同一份），所以匹配它而不是 membersOf('work')。
+    /runParallel\(workingMembers, '并行产出'\)[\s\S]{0,2000}?auditRoomClaims[\s\S]{0,2000}?runParallel\(reviewMembers/.test(clusterSrc), null);
+  check('先勘察再并行：勘察波在方案波之前（谁先查、谁后写）',
+    /runParallel\(workingMembers, '勘察'\)[\s\S]{0,600}?runParallel\(workingMembers, '并行产出'\)/.test(clusterSrc), null);
   check('没依据的说法只是「待核对项」，不是直接判定有问题',
     /不要把这条清单当成结论/.test(clusterSrc), null);
 }
