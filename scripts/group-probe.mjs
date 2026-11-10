@@ -71,6 +71,9 @@ const claims = msgs.filter(
 const tools = new Set();
 for (const m of withEvidence) for (const g of m.content.matchAll(/〔([a-z_]+)·证据〕/g)) tools.add(g[1]);
 const stoppedByItself = msgs.some((m) => m.role === 'system' && /自动续跑结束/.test(m.content));
+/* 提案数：群能不能把结论落成可执行的东西 —— 这条比"说了多少话"更能说明它是否在干活。 */
+const proposals = msgs.filter((m) => m.role === 'system' && m.content.startsWith('【提案·')).length;
+const nudges = msgs.filter((m) => m.role === 'system' && m.content.startsWith('【系统·提示】')).length;
 
 const summary = {
   goal: goal.split('\n').slice(-1)[0],
@@ -81,6 +84,8 @@ const summary = {
   evidenceRatio: msgs.length ? Number((withEvidence.length / msgs.length).toFixed(2)) : 0,
   tools: [...tools],
   fabricatedClaims: claims.length,
+  proposals,
+  nudges,
   stoppedByItself,
 };
 

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createLogger, type SheConfig, type LLMMessage, type StreamChunk, type ToolDefinition } from '@she/shared';
+import { nudgeTool } from '@she/agent-runtime';
 import { OpenAIProvider } from '@she/agent-runtime';
 import { AnthropicProvider } from '@she/agent-runtime';
 import type { LLMProvider } from '@she/shared';
@@ -829,6 +830,8 @@ ${transcriptFor(room)}${evidenceBoard}
   let reasoning = '';
   // What the member did to the shared plan, kept in its message so the rest of the room sees it.
   const toolNotes: string[] = [];
+  /* 这一轮真的调过哪些工具（给「该用没用」的提示用）。 */
+  const toolCallsSeen: string[] = [];
   const onChunk = (chunk: StreamChunk) => {
     if ((chunk.type === 'text' || chunk.type === 'reasoning') && chunk.content) {
       if (chunk.type === 'text') text += chunk.content;
@@ -870,6 +873,7 @@ ${transcriptFor(room)}${evidenceBoard}
           void rec;
           continue;
         }
+        toolCallsSeen.push(call.function.name);
         const isPlan = (planTools?.definitions ?? []).some((d) => d.name === call.function.name);
         const out = isPlan
           ? await planTools!.execute(call.function.name, args)
@@ -921,6 +925,22 @@ ${transcriptFor(room)}${evidenceBoard}
     // Kept so the end-of-wave room refresh does not wipe the chain the reader just watched stream.
     reasoning: reasoning.trim() || undefined,
   });
+  /*
+   * 「工具存在但没人用」：真机两次，模型写了"建议把 X 改成 Y"却一次没调 propose_change。
+   * 群里没有"下一句"、只有"下一轮"，所以提示必须落进消息流 —— 塞进这一轮的提示已经晚了。
+   */
+  try {
+    const wanted = nudgeTool({ text, usedTools: toolCallsSeen, available: tools.map((t) => t.name) });
+    if (wanted) {
+      store.append(room.id, {
+        role: 'system',
+        name: '系统',
+        content: `【系统·提示】${member.name} 刚说的那类话，本该用 ${wanted.tool}：${wanted.hint}`,
+      });
+    }
+  } catch {
+    /* 提示是锦上添花，出错就当没有 */
+  }
   onEvent?.({ type: 'status', content: `${member.name} 完成`, member: member.id, phase, memberState: 'done' } as any);
   return saved!;
 }

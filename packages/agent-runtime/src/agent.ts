@@ -41,6 +41,7 @@ import { composeKbIndexCard } from './kb-index-card.js';
 import { planRecall } from './recall-router.js';
 import { mapImpactLine } from './map-impact-line.js';
 import { toolHintLine } from './tool-hint.js';
+import { nudgeLine } from './tool-nudge.js';
 import {
   DEFAULT_BUDGET,
   budgetStop,
@@ -2194,6 +2195,37 @@ export class Agent {
       } catch {
         /* 工具提示是锦上添花：任何异常都降级成"没有提示"，不能让整轮失败 */
         hint = '';
+      }
+    }
+    /*
+     * 「工具存在但没人用」：读模型上一轮写完的那段话，如果它说了"建议改 X"却没落成提案、
+     * 说"就这么定了"却没建计划、凭"我记得"下结论却没查库 —— 就在这一轮末尾点一句。
+     * 与工具提示的区别：那条按任务类型说"这类活用哪些"，这条按**它刚说的话**说"这句话该用哪个"。
+     * 只追加在末尾（前缀缓存不受影响），一次最多一条。
+     */
+    if (process.env.SHE_TOOL_NUDGE !== '0') {
+      try {
+        const lastAssistant = [...this.history].reverse().find((m) => m.role === 'assistant' && m.content);
+        /*
+         * 这一轮调用过哪些工具：从历史尾部往上扫到上一条 user 消息为止。
+         * 不另存一份计数——历史是唯一事实来源，多存一份就会有不一致的那天。
+         */
+        const usedThisTurn: string[] = [];
+        for (let i = this.history.length - 1; i >= 0; i--) {
+          const m = this.history[i]!;
+          if (m.role === 'user') break;
+          for (const c of m.tool_calls ?? []) usedThisTurn.push(c.function.name);
+        }
+        const nudged = lastAssistant
+          ? nudgeLine({
+            text: String(lastAssistant.content ?? ''),
+            usedTools: usedThisTurn,
+            available: this.allToolDefs.map((t) => t.name),
+          })
+          : '';
+        if (nudged) hint = hint ? `${hint}\n${nudged}` : nudged;
+      } catch {
+        /* 与工具提示同样的原则：锦上添花，出错就当没有 */
       }
     }
     if (this.autoRecallFor !== content) {
