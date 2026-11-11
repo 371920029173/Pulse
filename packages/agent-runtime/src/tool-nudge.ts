@@ -70,11 +70,42 @@ const RULES: Rule[] = [
     tools: ['ask_user'],
     hint: '拿不准就问一句，别猜着往下走：ask_user 比返工便宜。',
   },
+  {
+    // "接口对不上" / "前后端不一致" —— 没看契约图
+    trigger: /(接口(对不上|不一致)|前后端(不一致|对不上)|端点(没|不)对上|契约(不一致|对不上))/,
+    tools: ['map_contracts', 'grep'],
+    hint: '这种"两边对不上"的判断有专门的图：map_contracts 列出确定/潜在威胁/无法对账三类，比逐个 grep 快。',
+  },
+  {
+    // "多步任务" / "先做什么" —— 没有树/计划
+    trigger: /(分几步|先做哪|排个顺序|接下来要做的|一堆事)/,
+    tools: ['tree_create', 'plan_create'],
+    hint: '多步的活先立结构：tree_create 长任务树、plan_create 立步骤，否则做到一半就丢了。',
+  },
+  {
+    // "又犯了一次" / "这个坑" —— 没查错题本
+    trigger: /(又(犯|撞|踩)|同一个错|这个坑|上次也这样)/,
+    tools: ['errorbook_lookup', 'kb_query'],
+    hint: '重复出现的错先去 errorbook_lookup 看有没有记过；没有就补一条，别让它第四次发生。',
+  },
+  {
+    // "明天/每天/半小时后" —— 说了要定时却没说怎么做
+    trigger: /(每天|每隔|明天|半小时后|定时|定期)/,
+    tools: ['schedule_create'],
+    hint: '这类"到点再做"的事用 schedule_create 建任务，不要靠记性。',
+  },
 ];
 
 
+export interface RulePick {
+  rule: Rule;
+  /** 命中规则时能用的工具；一个都没有时是 null，且 `missing` 说明缺的是哪个。 */
+  tool: string | null;
+  missing: string;
+}
+
 /** 命中哪条规则、该点哪个工具。主工具已经用过就算"做对了"，不退回备选工具。 */
-function pickRule(text: string, usedTools: readonly string[], available: readonly string[]): Rule | null {
+function pickRuleDetailed(text: string, usedTools: readonly string[], available: readonly string[]): RulePick | null {
   const used = new Set(usedTools);
   const have = new Set(available);
   for (const rule of RULES) {
@@ -82,9 +113,20 @@ function pickRule(text: string, usedTools: readonly string[], available: readonl
     const primary = rule.tools[0];
     if (primary && have.has(primary) && used.has(primary)) continue;
     const usable = rule.tools.find((t) => have.has(t) && !used.has(t));
-    if (usable) return rule;
+    /*
+     * 一个都没有：这条规则命中说明"该做这件事"，但工具没注册 —— 静默会让人以为系统在正常工作。
+     * 返回 missing，由调用方决定要不要说（默认只在显式打开时说，免得变成噪声）。
+     */
+    if (!usable) return { rule, tool: null, missing: rule.tools[0] };
+    return { rule, tool: usable, missing: '' };
   }
   return null;
+}
+
+function pickRule(text: string, usedTools: readonly string[], available: readonly string[]): Rule | null {
+  const picked = pickRuleDetailed(text, usedTools, available);
+  // 有工具才提示；没有工具的情况交给 nudgeMissingTool（默认静默）
+  return picked && picked.tool ? picked.rule : null;
 }
 
 /**
@@ -104,4 +146,18 @@ export function nudgeTool(input: NudgeInput): { tool: string; hint: string } | n
   const used = new Set(input.usedTools);
   const tool = rule.tools.find((t) => input.available.includes(t) && !used.has(t));
   return tool ? { tool, hint: rule.hint } : null;
+}
+
+/**
+ * 规则命中了，但需要的工具一个都没注册 —— 这时候「静默」是错的：
+ * 系统看起来一切正常，实际上缺的是能力本身。默认不打扰（返回空串），
+ * 显式传 verbose 才说出来，给设置页/自检用。
+ */
+export function nudgeMissingTool(input: NudgeInput, opts?: { verbose?: boolean }): string {
+  if (!opts?.verbose) return '';
+  const picked = pickRuleDetailed(input.text ?? '', input.usedTools, input.available);
+  if (!picked || picked.tool) return '';
+  const missing = picked.missing;
+  const hint = picked.rule.hint;
+  return `【提示·缺工具】这句话本该用 ${missing}，但这一轮没有注册它（${hint}）`;
 }

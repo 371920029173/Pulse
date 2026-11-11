@@ -889,6 +889,53 @@ ${transcriptFor(room)}${evidenceBoard}
       }
       reply = await provider.chat(messages, allTools, onChunk, signal);
     }
+    /*
+     * 「提示落在下一轮」有个致命弱点：如果这一波就是最后一波，下一轮根本不存在，提示没人看。
+     * 真机两次证实了这点（nudges=2/3，proposals=0）。
+     *
+     * 所以在这里直接补一步：把"你刚才那句话该落成 X"追加成一条消息，再给它一次机会（只一次）。
+     * 这是同一轮里的补救，不是又一轮讨论 —— 它只在真的命中、且这一轮没做过那件事时发生。
+     */
+    const wantNow = nudgeTool({ text, usedTools: toolCallsSeen, available: tools.map((t) => t.name) });
+    if (wantNow && phase !== '勘察') {
+      messages.push({ role: 'assistant', content: text || '(空)' });
+      messages.push({
+        role: 'user',
+        content: `【补一步】你刚才说的话该落成 ${wantNow.tool}：${wantNow.hint}\n现在就调用它；确实没有可记的内容就直接回答"没有"。`,
+      });
+      try {
+        const followUp = await provider.chat(messages, allTools, onChunk, signal);
+        for (const call of followUp.tool_calls ?? []) {
+          let args: Record<string, unknown> = {};
+          try { args = JSON.parse(call.function.arguments || '{}') as Record<string, unknown>; } catch { /* 交给工具报缺 */ }
+          if (call.function.name === 'propose_change') {
+            store.append(room.id, {
+              role: 'system',
+              name: '系统',
+              content: [
+                `【提案·${member.name}】`,
+                `- 文件：${String(args.file ?? '(未给)')}`,
+                `- 为什么：${String(args.why ?? '(未给)')}`,
+                `- 怎么做：${String(args.how ?? '(未给)')}`,
+              ].join('\n'),
+            });
+            onEvent?.({ type: 'status', content: `${member.name} 补提了一条改动提案`, member: member.id, phase } as any);
+            toolCallsSeen.push('propose_change');
+            continue;
+          }
+          const isPlan2 = (planTools?.definitions ?? []).some((d) => d.name === call.function.name);
+          const out2 = isPlan2
+            ? await planTools!.execute(call.function.name, args)
+            : await readTools!.execute(call.function.name, args);
+          toolCallsSeen.push(call.function.name);
+          if (!isPlan2) toolNotes.push(`〔${call.function.name}·证据〕${out2.trim().slice(0, 400)}`);
+        }
+        if (followUp.content) text = [text, followUp.content].filter(Boolean).join('\n\n');
+      } catch {
+        /* 补一步失败不影响主回答 */
+      }
+    }
+
     if (!text && reply.content) text = reply.content;
   } catch (err) {
     // A stop request is not a provider failure: no fallback, let the wave unwind.
