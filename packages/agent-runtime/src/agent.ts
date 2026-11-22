@@ -98,6 +98,7 @@ import {
   fingerprint,
   isContextOverflowError,
   keepTokensFor,
+  overflowKeepTokens,
   retrievalAnchors,
   summarizeExtractively,
   userLinesExcerpt,
@@ -439,6 +440,18 @@ export class Agent {
   private awaitingMissSample = false;
   /** Aborts the in-flight turn (LLM request + tool loop). */
   private aborter: AbortController | null = null;
+  /**
+   * 这一轮最后一次"有生命迹象"的时刻（毫秒时间戳），以及那一刻在等什么。
+   *
+   * 为什么要它：`isRunning()` 只回答"有一轮没结束"，而"在跑"和"卡死"在接口上是同一个 true。
+   * 2026-11-22 实测：父轮次等子任务，子任务 13 分钟一条事件都没写，界面一直在转。
+   * 所以界面需要的是 `now - lastActivityAt` 加上"当时在等什么" —— 模型首 token 与工具的量级差
+   * 10 倍以上（900k 提示词 40–60 s；子任务预算 900 s），同一个阈值必然误伤一边。
+   */
+  private lastActivityAt = 0;
+  private activityPhase = 'idle';
+  /** 本次请求的提示词 token 估算，用来算"模型首 token 该等多久"。 */
+  private lastPromptTokensForWait = 0;
   /**
    * True while a turn is executing, for ANY entry point.
    *
@@ -1137,6 +1150,9 @@ export class Agent {
       this.drainInterjections(messages, onChunk);
 
       const track = (chunk: StreamChunk) => {
+      /* 每个可观测事件都算"还活着"：模型 chunk、重试状态行、用量回报。 */
+      this.lastActivityAt = Date.now();
+      this.activityPhase = chunk.type === 'text' || chunk.type === 'reasoning' ? 'streaming' : this.activityPhase;
         if (chunk.type === 'usage' && chunk.usage) {
           this.tokenUsage.prompt_tokens += chunk.usage.prompt_tokens || 0;
           this.tokenUsage.completion_tokens += chunk.usage.completion_tokens || 0;
@@ -1220,15 +1236,23 @@ export class Agent {
         onChunk?.(chunk);
       };
       /*
-       * 到天花板就先压一次再发。它在 try 之外、也在这一轮真正发请求之前：压缩自身出错（模型写不
-       * 出摘要、盘写不进去）都在 `compactNow` 里就地兜住，不该把这一轮判死 —— 压不动时这次请求
-       * 照发，最坏就是走到下面那个"模型端说太长了"的兜底。
+       * 这里原本有一条"本地估算到阈值就先压"的判断，2026-11-22 按用户要求**删除**。
+       *
+       * 理由是他两次说清的那两条：①本地估算不构成事实 —— 它拿一个我们猜的窗口去算，猜错就把健康
+       * 的会话压掉（实测模型接受 53.9 万 token 的提示词，我却按 12.8 万判断，一次折叠掉 13,864 条
+       * 原文，用户的原话是"你的压缩了就不让看前文了"）；②唯一该压的时刻是**模型端自己说太长**，
+       * 那时压极早期的一小段、其余原样再发。
+       *
+       * 所以现在唯一的自动触发点是下面 catch 里的 `isContextOverflowError`。代价是每个会话撞墙时
+       * 多付一次必然失败的请求 —— 这个代价是用户明确选的：估算宁可不用，也不要一个悄悄发生的压缩。
        */
-      await this.maybeCompact(messages, onChunk, track);
-
       const requestEstimate = estimateRequest(messages, this.overheadChars(), this.charsPerToken);
       this.pendingRequestChars = requestEstimate.chars;
       this.lastRequestTokens = requestEstimate.tokens;
+      /* 进入"等模型"：这一刻起，多久算久按提示词量算（见 getLiveness）。 */
+      this.lastPromptTokensForWait = requestEstimate.tokens;
+      this.lastActivityAt = Date.now();
+      this.activityPhase = 'model';
 
       let response: LLMMessage;
       try {
@@ -1297,11 +1321,19 @@ export class Agent {
             this.runRecorder?.step('上下文溢出，但自动压缩被关闭：未压缩，按失败处理');
           } else if (overflowCompactions < 2) {
             overflowCompactions += 1;
-            const done = await this.compactNow('overflow', {
-              onChunk,
-              track,
-              keepScale: overflowCompactions > 1 ? 0.25 : 0.5,
-            });
+            /*
+             * 保留 **30k 起**的尾巴（随窗口长到 3%，第二次减半），其余折叠进摘要。
+             *
+             * 数值是用户定的（2026-11-22，先 40% → 50% → 10k → 最终「30k 起」）。
+             * 触发条件始终只有一个：模型端自己拒绝了；这里只决定留多少。原先走的是 `keepTokensFor`（窗口的
+             * 百分之几），那等于"模型一说太长就把八成上下文换成摘要"—— 用户的原话是：压缩了以后
+             * 前面的也传不就行了，为什么不是压极早期的一部分、剩下的不变。所以这里是一个与窗口同量级
+             * 的明确比例：折掉的只是头部，尾巴原样再发。
+             *
+             * 第二次必须比第一次折得更深，否则同一份尾巴再发一遍是一模一样的失败（见上面那条注释）。
+             */
+            const keepTokens = overflowKeepTokens(this.contextWindow.tokens, overflowCompactions);
+            const done = await this.compactNow('overflow', { onChunk, track, keepTokens });
             if (done) {
               const fresh = this.messagesForRequest().messages;
               messages.splice(0, messages.length, ...fresh);
@@ -1587,6 +1619,13 @@ export class Agent {
             const early = prefetched.get(callIndex);
 
             log.info(remembered !== undefined ? `Reusing tool result: ${name}` : `Executing tool: ${name}`);
+            /*
+             * 工具开始就该盖戳：之前盖在 `runRecorder?.tool(...)` 那一行（工具**结束**之后），
+             * 于是长工具运行期间 phase 还停在 'model' —— 期望静默按提示词量算，180 秒的工具会被
+             * 判成"等模型超时"（用户 2026-11-22 报的就是这个）。
+             */
+            this.lastActivityAt = Date.now();
+            this.activityPhase = `tool:${name}`;
             const toolStart = Date.now();
             /*
              * Duration is taken from where the work actually started. A prefetched call began
@@ -1654,7 +1693,9 @@ export class Agent {
                * model-supplied ticket are the agent's own adjustments — what a reader wants is
                * what the model asked for.
                */
-              const toolEvent = this.runRecorder?.tool({
+              this.lastActivityAt = Date.now();
+      this.activityPhase = 'model';
+      const toolEvent = this.runRecorder?.tool({
                 name,
                 args: tc.function.arguments,
                 result: typeof result === 'string' ? result : JSON.stringify(result ?? ''),
@@ -3053,6 +3094,27 @@ export class Agent {
    *
    * `turnActive` is the flag `runExclusive` already sets for exactly this purpose.
    */
+  /**
+   * 生命迹象快照：界面用 `ageMs` 与 `expectedMs` 判三态（live / stalled / dead）。
+   *
+   * 期望静默**按在等什么**算，不拍常数：
+   *   · 等模型首 token：实测 900k 提示词 40–60 s → `0.06 s × 千token + 20 s`
+   *   · 工具在跑：工具自己的 `timeout_ms`（shell 常见 180 s；子任务 900 s）+ 15 s
+   *   · 流式输出中：15 s（正常每几十毫秒一个 chunk）
+   */
+  getLiveness(): { running: boolean; ageMs: number; phase: string; expectedMs: number } {
+    const running = this.isRunning();
+    const ageMs = this.lastActivityAt > 0 ? Date.now() - this.lastActivityAt : 0;
+    const phase = running ? this.activityPhase : 'idle';
+    let expectedMs = 15_000;
+    if (phase.startsWith('tool:')) expectedMs = 195_000;
+    else if (phase === 'streaming') expectedMs = 15_000;
+    else if (phase === 'model' || phase === 'idle') {
+      expectedMs = Math.round((this.lastPromptTokensForWait / 1_000) * 60) + 20_000;
+    }
+    return { running, ageMs, phase, expectedMs };
+  }
+
   isRunning(): boolean {
     return this.turnActive;
   }
@@ -3427,8 +3489,7 @@ export class Agent {
    * 上下文已经变小了。
    *
    * 手动这条路**不受「接近窗口时自动压缩」开关管**：那个开关的名字与设置页文案都是关于"自动"的，
-   * 而这里是用户按下的按钮。两条自动路径（阈值、模型端溢出）都由开关把关 —— 见
-   * `maybeCompact()` 与 catch 里的那段。
+   * 而这里是用户按下的按钮。现在唯一的自动路径是"模型端说太长"，由开关把关 —— 见 catch 里那段。
    */
   async forceCompact(reason = 'manual'): Promise<{ ok: boolean; reason?: string; beforeTokens?: number; afterTokens?: number }> {
     const before = estimateRequest(this.messagesForRequest().messages, this.overheadChars(), this.charsPerToken).tokens;
@@ -3449,11 +3510,29 @@ export class Agent {
   }
 
   /**
-   * 到窗口的百分之多少就压。
+   * 这一次请求要留给输出的 token 数。
    *
-   * 压过一次之后阈值抬到 0.95：压缩只折叠一次，之后每一轮都在摘要后面追加。阈值不抬的话，压完
-   * 紧接着又会越线 —— 于是每轮压一次、每轮改一次前缀，那正是这个设计要避免的东西。抬到很高而不是
-   * 抬到 1：真到了窗口边缘还是得压，否则会话又会卡死在同一个地方。
+   * provider 在 `maxTokens` 为 0（"不设产品上限"）时发的是 131072 —— 见 `providers/openai.ts` 里
+   * 那句"仍旧给一个高天花板"。所以**容量必须按真实发送值算**：本会话实测提示词估算 919,602，
+   * 1M 窗口看似装得下，加上这 131,072 就是 1,050,674，模型照样拒绝（用户看到的"才多少？怎么又压缩一次"）。
+   */
+  private outputReserveTokens(): number {
+    const configured = Number((this.config.llm as { maxTokens?: number } | undefined)?.maxTokens);
+    return Number.isFinite(configured) && configured > 0 ? configured : 131_072;
+  }
+
+  /** 提示词能用到多少 token：窗口扣掉输出预留，再留 1% 给估算误差。 */
+  private promptCeilingTokens(): number {
+    const ceiling = Math.floor(this.contextWindow.tokens * 0.99) - this.outputReserveTokens();
+    return Math.max(2_000, ceiling);
+  }
+
+  /**
+   * 窗口的百分之多少以上算"该压了"。
+   *
+   * **2026-11-22 起它不再触发任何自动压缩**：按本地估算先压的那条路已按用户要求删除（猜错窗口就
+   * 压掉健康会话）。现在它只用在两处：状态接口把这条线报给界面（"离天花板还有多远"），以及
+   * `restoreCompaction()` 判断"窗口调大之后要不要把旧摘要收起来"。
    */
   private compactAtShare(): number {
     /*
@@ -3552,6 +3631,24 @@ export class Agent {
     if (!rec || rec.v !== 1 || typeof rec.digest !== 'string' || typeof rec.nextFingerprint !== 'string'
       || typeof rec.covered !== 'number' || rec.digest.length < MIN_DIGEST_CHARS) {
       this.quarantineCompaction(file, '内容形状不符合压缩记录');
+      return;
+    }
+    /*
+     * 窗口调大了，这份摘要就该收起 ——「设置都撤回去了，之前的信息为什么不回来」。
+     *
+     * 2026-11-22 用户报的就是这个：把 SHE_CONTEXT_WINDOW 改回 1M 之后，摘要照样每轮重发，被折叠的
+     * 一万三千多条原文再也进不了请求。设置是用户自己的，改回去就该真的回去，所以这里把"要不要压"
+     * 重新算一遍：压之前的量现在还装得下，就收起摘要、原文照发。文件挪到一边而不是删掉（.she 下
+     * 所有文件的约定见 state-file.ts）。
+     *
+     * 用 0.9 而不是 1.0：正卡在触发线上时会立刻再压一次，那等于白收起一回。
+     */
+    const unfoldLimit = this.contextWindow.tokens * this.compactAtShare();
+    if (typeof rec.beforeTokens === 'number' && rec.beforeTokens > 0 && rec.beforeTokens <= unfoldLimit * 0.9) {
+      this.quarantineCompaction(
+        file,
+        `窗口 ${this.contextWindow.tokens} 下，压之前的 ${rec.beforeTokens} tokens 仍装得下（触发线 ${Math.round(unfoldLimit)}），收起摘要、原文照发`,
+      );
       return;
     }
     this.compactionState = rec as CompactionState;
@@ -3805,14 +3902,55 @@ export class Agent {
    */
   private async compactNow(
     reason: string,
-    opts: { onChunk?: (c: StreamChunk) => void; track?: (c: StreamChunk) => void; keepScale?: number } = {},
+    opts: {
+      onChunk?: (c: StreamChunk) => void;
+      track?: (c: StreamChunk) => void;
+      keepScale?: number;
+      /**
+       * 保留多少 token（覆盖 `keepTokensFor`）。溢出兜底用它：用户要的是"只压极早期的一小段、
+       * 其余的照发"，而按窗口比例算出来的默认保留量会把大半段也丢掉。
+       */
+      keepTokens?: number;
+    } = {},
   ): Promise<boolean> {
     if (this.compacting) return false;
     const history = this.history;
-    const cut = chooseCutIndex(history, keepTokensFor(this.contextWindow.tokens, opts.keepScale ?? 1));
+    const targetKeep = opts.keepTokens ?? keepTokensFor(this.contextWindow.tokens, opts.keepScale ?? 1);
+    /*
+     * 切点按**要发出去的那一份**算，不按原始历史算。
+     *
+     * 这两者的差距是实测出来的（2026-11-22，本会话）：原始历史 3,035,520 tokens，而同一个请求
+     * 因为工具结果按预算截断，只有 919,602 —— 相差 3.3 倍。按原始量出来的"折掉 40%"，在真正
+     * 发出去的请求上只省了 41,000（919,602 → 878,421），等于没折，下一轮立刻又撞墙。
+     *
+     * 预算不会增删消息，只截断单条工具结果，所以下标一一对应：可以在这里先算好"发出去的那一份"，
+     * 用它选切点，再拿同一个下标去切原始历史。
+     */
+    const requestFacing = fitToolResultsToBudget(history, toolResultBudgetFor(this.contextWindow.tokens));
+    /*
+     * 折到"整份请求装得下"为止，而不是折一个固定比例。
+     *
+     * 天花板 = 窗口 − 输出预留（见 `promptCeilingTokens`）。每一轮先按目标保留量（默认窗口的 60%）
+     * 选切点，估一遍**折完之后的整份请求**（保留段 + 系统提示词与工具表的固定开销 + 摘要预留）；
+     * 还超就把保留量再收紧 25%，最多 8 次。工具结果单条预算 64k 字符，留几条就能把 40k 窗口顶爆，
+     * 所以"比例"只能当起点，装得下才是终点。
+     */
+    /* 固定开销与摘要预留都按同一个换算比折算成 token —— 不引入新依赖，算法与 estimateRequest 一致。 */
+    const perToken = this.charsPerToken > 0 ? this.charsPerToken : 3.47;
+    const overhead = Math.round(this.overheadChars() / perToken);
+    const digestReserve = Math.round(digestMaxChars(this.contextWindow.tokens) / perToken);
+    const ceiling = this.promptCeilingTokens();
+    let keep = Math.min(targetKeep, Math.max(1_000, ceiling - overhead - digestReserve));
+    let cut = chooseCutIndex(requestFacing, keep);
+    for (let attempt = 0; attempt < 8 && cut > 0; attempt++) {
+      const keptTail = estimateRequest(requestFacing.slice(cut), 0, perToken).tokens;
+      if (keptTail + overhead + digestReserve <= ceiling) break;
+      keep = Math.max(500, Math.floor(keep * 0.75));
+      cut = chooseCutIndex(requestFacing, keep);
+    }
     if (cut <= 0) {
       // 静默的拒绝最难查：轨迹里有一条，日志里什么都没有。两边都要有，理由见下一条。
-      const why = `上下文压缩没有做成：找不到可用的切点（历史 ${history.length} 条，保留目标 ${keepTokensFor(this.contextWindow.tokens, opts.keepScale ?? 1)} tokens）`;
+      const why = `上下文压缩没有做成：找不到可用的切点（历史 ${history.length} 条，保留目标 ${keep} tokens）`;
       log.warn(why);
       this.runRecorder?.step(why);
       return false;
@@ -3935,34 +4073,6 @@ export class Agent {
     } finally {
       this.compacting = false;
     }
-  }
-
-  /**
-   * 到阈值就先压一次，然后照常发这一轮。
-   *
-   * 放在**发请求之前**：这是唯一不花钱的一刻 —— 压完还发得出去，就没有那次必然失败的请求，也没有
-   * 用户看到的红字。模型端那条路（`isContextOverflowError`）是兜底，管的是"我们猜的窗口偏大"或者
-   * "一次工具调用就把历史顶过了窗口"。
-   */
-  private async maybeCompact(
-    messages: LLMMessage[],
-    onChunk?: (c: StreamChunk) => void,
-    track?: (c: StreamChunk) => void,
-  ): Promise<void> {
-    if (!this.autoCompactEnabled()) return;
-    const estimate = estimateRequest(messages, this.overheadChars(), this.charsPerToken);
-    const limit = Math.round(this.contextWindow.tokens * this.compactAtShare());
-    /*
-     * 到线之前**不打日志**（每一轮都打会淹掉别的），到线才说 —— 而"离线多远"由状态接口回答。
-     * 这一行是给"它到底压没压、按什么判断"用的：出问题时它就是第一个该看的数字。
-     */
-    if (estimate.tokens < limit) return;
-    log.info(`到上下文阈值：${estimate.tokens} ≥ ${limit} tokens（窗口 ${this.contextWindow.tokens}），开始压缩`);
-    const done = await this.compactNow('threshold', { onChunk, track });
-    if (!done) return;
-    // 压成功了才动这个数组：没压的时候它必须逐字节等于压之前 —— 见 messagesForRequest 的注释。
-    const fresh = this.messagesForRequest().messages;
-    messages.splice(0, messages.length, ...fresh);
   }
 
   setHistory(messages: LLMMessage[]): void {

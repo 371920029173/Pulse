@@ -377,6 +377,38 @@ export function keepTokensFor(windowTokens: number, keepScale = 1): number {
 }
 
 /**
+ * 溢出兜底要保留多少 token —— **绝对值 10k**（第二次 5k）。
+ *
+ * 数值是用户定的（2026-11-22）：「模型报超出长度拒绝才压缩到 10k，本地不判断」。
+ * 之前按窗口比例算（先 40%、后 50%）试过两版，问题是：比例的分母是窗口，而窗口本身是猜的/填的，
+ * 于是"折完还剩多少"跟着一个不可靠的数走。绝对量没有这个问题 —— 10k 在任何窗口下都装得下，
+ * 而且触发条件仍然只有一个：**模型端自己拒绝了**。
+ *
+ * 与 `keepTokensFor` 的区别：那条是"压缩后保留的最近对话量"（窗口的 5%，夹 4k–8k，给手动压用）；
+ * 这条是溢出兜底的固定尾巴。
+ */
+export const OVERFLOW_KEEP_FLOOR = 30_000;
+
+/**
+ * 保留量还要跟着窗口长一点：窗口大到 1M 以上时，30k 只占 3%，尾巴会短到"模型刚说完就忘"。
+ * 3% 这个系数是保守取的 —— 它只在**超大窗口**上生效，小窗口一律走 30k 地板。
+ */
+export const OVERFLOW_KEEP_SHARE = 0.03;
+
+/**
+ * 这一次溢出兜底要保留多少 token：**30k 起**，随窗口线性长到 3%，第二次减半（至少 15k）。
+ *
+ * 用户 2026-11-22 的口径变化记在这里，免得下一个改的人又猜：
+ *   先定 40%（按窗口比例）→ 改 50% → 改「绝对 10k」→ **最终"30k 起"**。
+ * 最后这一版的意思：10k 太狠（早期上下文几乎全丢），窗口一半太浪费（模型端明明刚拒绝过，
+ * 说明慢的是这一侧的容量，不是尾巴的价值）。
+ */
+export function overflowKeepTokens(windowTokens: number, attempt = 1): number {
+  const base = Math.max(OVERFLOW_KEEP_FLOOR, Math.round(Math.max(0, windowTokens) * OVERFLOW_KEEP_SHARE));
+  return attempt > 1 ? Math.max(Math.round(OVERFLOW_KEEP_FLOOR / 2), Math.round(base / 2)) : base;
+}
+
+/**
  * 切点选在哪儿：返回切点下标 `cut`，即将被摘要的是 `history.slice(0, cut)`，保留的是 `history.slice(cut)`。
  *
  * **切点必须落在 assistant 消息上**，这不是审美问题，是接口约束：摘要以 user 角色插进去

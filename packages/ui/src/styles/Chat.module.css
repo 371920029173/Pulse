@@ -2165,3 +2165,35 @@
 .confirmHead { display: flex; align-items: center; gap: 8px; font-weight: 650; font-size: 13px; }
 .confirmHeadIcon { font-size: 15px; line-height: 1; }
 .confirmTool { font-size: 11.5px; opacity: 0.85; }
+
+/* 生命迹象横幅：这一轮静默超过期望的两倍时出现（把「在跑」和「卡住」分开）。 */
+.noticeBar {
+  /* inputWrapper 是 wrap 行：不占满一行就会和纸夹挤在同一排。 */
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 4px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--warn-border, #b8860b);
+  background: var(--warn-bg, rgba(184, 134, 11, 0.12));
+  color: var(--text, inherit);
+  font-size: 13px;
+}
+
+.noticeAction {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--warn-border, #b8860b);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.noticeAction:hover {
+  background: var(--warn-bg-hover, rgba(184, 134, 11, 0.22));
+}

@@ -1,6 +1,18 @@
-import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import {
+  appendFileSync,
+  closeSync,
+  copyFileSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { createLogger, type LLMMessage } from '@she/shared';
 import { loadStateFile, saveStateFile } from './state-file.js';
 
@@ -71,8 +83,62 @@ export interface SessionStoreFile {
   sessions: ChatSession[];
 }
 
-/** Current on-disk format for the session list. */
-const SCHEMA = 'she-sessions/0.2';
+/**
+ * Current on-disk format for the session list.
+ *
+ * 0.3 split the transcript out of the index (see `SESSIONS_DIR`): a 0.2 file still carries
+ * `messages` inside each session and is split on load.
+ */
+const SCHEMA = 'she-sessions/0.3';
+
+/**
+ * Where each conversation's transcript lives: `.she/sessions/<id>/messages.jsonl`, one `LLMMessage`
+ * per line.
+ *
+ * The index used to carry every conversation's `messages`, so ONE save rewrote all of them — and a
+ * save happens on every turn tick, on activate, on create, on a title change. Measured 2026-11-22 on
+ * a real app home: `.she/sessions.json` = 101 MB, and one `JSON.stringify` + `writeFileSync` = 571 ms
+ * during which Node's single thread was fully blocked, so SSE could not flush and the UI sat on the
+ * last tool call. (`saveStateFile` then fsyncs and renames, so the true cost was higher still.)
+ *
+ * Splitting gives the two properties that fix it:
+ *   - the index is metadata only (tens of bytes per session), so its 15 write sites stay cheap;
+ *   - a new turn APPENDS one line to one conversation's file instead of rewriting 101 MB.
+ *
+ * `ChatSession.messages` in memory is unchanged, which is why every caller still reads
+ * `session.messages` without knowing any of this.
+ */
+const SESSIONS_DIR = 'sessions';
+const MESSAGES_FILE = 'messages.jsonl';
+
+/**
+ * Content fingerprint of one message — the answer to "is the new transcript the old one with more
+ * on the end?".
+ *
+ * A digest rather than a kept copy of the text: comparing by holding a second copy of every message
+ * would double the memory a long conversation occupies (the 101 MB store would become 101 MB of
+ * heap). Forty hex characters per message cost nothing and are compared exactly.
+ *
+ * The work is bounded by ONE session's transcript, not the whole store — which is the difference
+ * that matters: the old code paid for every conversation, on every tick.
+ */
+function fingerprint(message: LLMMessage): string {
+  return createHash('sha1').update(JSON.stringify(message)).digest('hex');
+}
+
+/**
+ * The directory name for a session id.
+ *
+ * Ids are not all ours: `ensure()` accepts an id straight from a client, and `../x` would escape
+ * `.she/sessions` while a Windows-illegal character would make the write throw. Ids that need no
+ * change are used verbatim, so the layout stays readable and greppable; anything else gets a hash
+ * suffix, so two different ids can never fold onto one directory.
+ */
+function sessionDirName(id: string): string {
+  const safe = id.replace(/[^A-Za-z0-9._-]/g, '_');
+  if (safe === id && safe !== '.' && safe !== '..') return safe;
+  return `${safe.slice(0, 40)}-${createHash('sha1').update(id).digest('hex').slice(0, 8)}`;
+}
 
 /**
  * Validate and repair a loaded session file.
@@ -95,6 +161,11 @@ function normalizeSessionFile(raw: SessionStoreFile): SessionStoreFile {
       ...(entry as ChatSession),
       // These three are read unconditionally elsewhere, so they must exist.
       title: typeof s.title === 'string' ? s.title : 'New chat',
+      /*
+       * `messages` survives on the TYPE because callers read it everywhere, but on disk it is
+       * optional now: a 0.3 index has none, and `load()` fills each session from its jsonl. Keeping
+       * the default here is what makes a 0.2 file (transcripts inline) parse into the same shape.
+       */
       messages: Array.isArray(s.messages) ? s.messages : [],
       updated_at: typeof s.updated_at === 'string' ? s.updated_at : new Date().toISOString(),
     });
@@ -146,17 +217,21 @@ export function assertWritableSessions(data: SessionStoreFile): void {
       throw new Error(`会话 id 重复: ${s.id}，拒绝写入`);
     }
     ids.add(s.id);
-    if (!Array.isArray(s.messages)) {
+    /*
+     * The index no longer carries transcripts, so a MISSING `messages` is the normal (0.3) shape and
+     * must not be refused. A PRESENT-but-not-array one still is: the loader repairs that to `[]`,
+     * and a repair on the write side is silent loss.
+     */
+    if ('messages' in s && !Array.isArray((s as ChatSession).messages)) {
       throw new Error(`会话 ${s.id} 的 messages 不是数组，写下去整段对话会变成空，拒绝写入`);
     }
     if (typeof s.title !== 'string') {
       throw new Error(`会话 ${s.id} 的 title 不是字符串，写下去会被改名，拒绝写入`);
     }
     if (typeof s.updated_at !== 'string') {
-      throw new Error(`会话 ${s.id} 的 updated_at 不是字符串，拒绝写入`);
+      throw new Error(`会话 ${s.id} 的 updated_at 不是字符串，写下去会被改成"现在"，拒绝写入`);
     }
   }
-
   if (data.active_id !== null && !ids.has(data.active_id)) {
     throw new Error(`active_id 指向不存在的会话: ${data.active_id}，拒绝写入`);
   }
@@ -214,6 +289,8 @@ export function chooseStartupSession(
 
 export class SessionStore {
   private path: string;
+  /** `<root>/.she` — holds the index and the per-session transcript directories. */
+  private stateDir: string;
   /** Project directory this file belongs to (`<root>/.she/sessions.json`). */
   readonly rootDir: string;
   private data: SessionStoreFile;
@@ -221,6 +298,15 @@ export class SessionStore {
   private recovery: { backup: string; reason: string } | null = null;
   /** Set when the previous file was upgraded in place. */
   private migratedFrom: string | null = null;
+  /**
+   * What each session's jsonl is known to hold: its line count, and one fingerprint per line.
+   *
+   * This is the precondition that makes an append safe — "this file holds exactly these N lines"
+   * — so line N+1 can be added without reading the file back. `count: -1` means "not in sync"
+   * (a torn last line, an unreadable file, a session adopted from elsewhere): the next write
+   * rewrites that one file instead of appending onto a guess.
+   */
+  private written = new Map<string, { count: number; fp: string[] }>();
   /**
    * 本 store 发出去的最后一个时间戳（毫秒）。见 `stamp()`。
    *
@@ -261,6 +347,7 @@ export class SessionStore {
     const dir = join(baseDir, '.she');
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     this.rootDir = baseDir;
+    this.stateDir = dir;
     this.path = join(dir, 'sessions.json');
     this.data = { schema_version: SCHEMA, active_id: null, sessions: [] };
     this.load();
@@ -281,8 +368,10 @@ export class SessionStore {
       empty: () => ({ schema_version: SCHEMA, active_id: null, sessions: [] }),
       parse: (raw) => normalizeSessionFile(raw as SessionStoreFile),
       migrations: {
-        // 0.1 stored the same shape; the upgrade exists so the version can be
-        // bumped without stranding anyone who already has a file.
+        // 0.2 and 0.1 stored the same shape (messages inline); the version bump exists so the
+        // format can move without stranding anyone who already has a file. Pulling the transcripts
+        // out is a separate, idempotent step — see `splitInlineMessages`.
+        'she-sessions/0.2': (raw) => ({ ...raw, schema_version: SCHEMA }),
         'she-sessions/0.1': (raw) => ({ ...raw, schema_version: SCHEMA }),
         // A file with no version at all is treated as 0.1, which is what every
         // build before this one wrote.
@@ -291,6 +380,22 @@ export class SessionStore {
     });
 
     this.data = outcome.data;
+    /*
+     * BEFORE any save below. Every save writes the thin index, and the thin index has no
+     * `messages` in it — so if a 0.2 file's transcripts are still only in memory at that point,
+     * the first save is the moment the user's history is gone. This is also why the split makes a
+     * copy of the old file instead of renaming it away.
+     */
+    this.splitInlineMessages();
+    /*
+     * **不要**在这里把转写全读回来。
+     *
+     * 2026-11-22 的 OOM 就是这么来的：拆分存储之后仍然在 load() 里 loadMessages()，45 个会话
+     * 105 MB 转写全反序列化进堆，Electron 直接 `Reached heap limit`，界面变成空壳、刷新再撞一次。
+     * 改成惰性：谁读 `session.messages` 才读那一条（读一次记住）。调用方一行没改。
+     */
+    this.attachLazyMessages();
+
     if (outcome.recovered) {
       this.recovery = outcome.recovered;
       /*
@@ -316,6 +421,232 @@ export class SessionStore {
     this.pinMissingDirectories();
   }
 
+  /** Where one session's transcript lives. */
+  private messagesPath(id: string): string {
+    /*
+     * 同级文件，不是 `sessions/<id>/messages.jsonl`：`sessions/<id>/` 是**会话状态目录**
+     * （compaction.json、runs/…），`check:session` 钉着"adopt 把会话搬到新项目时状态目录默认不动"。
+     * 转写是**记录**（与 sessions.json 同类），放进状态目录会让 adopt 必然在那里建出目录，
+     * 与那条不变量冲突。放成同级之后：记录跟着会话走，状态目录照旧留在原项目。
+     */
+    return join(this.stateDir, SESSIONS_DIR, `${sessionDirName(id)}.jsonl`);
+  }
+
+  /**
+   * Move transcripts out of the index, once.
+   *
+   * A file written by an older build has every conversation's `messages` inline. Those must reach
+   * their own jsonl files before this build writes the thin index (every `save()` drops
+   * `messages`), or the first save silently deletes the history.
+   *
+   * Idempotent by construction: the second run finds no inline messages at all and returns without
+   * touching a file — no second backup, no rewritten jsonl. That is also why the backup is a COPY:
+   * if the process dies between the copy and the thin write, the next start sees the old file
+   * again, backs it up again, and rewrites the same content into the same jsonl.
+   */
+  private splitInlineMessages(): void {
+    const inline = this.data.sessions.filter((s) => (s.messages?.length ?? 0) > 0);
+    if (inline.length === 0) return;
+
+    const backup = this.backupBeforeSplit();
+    for (const s of this.data.sessions) {
+      // A session with no messages gets no file: an empty transcript needs no storage, and one
+      // directory per abandoned "New chat" is noise nobody asked for.
+      if (s.messages.length > 0) this.writeMessages(s.id, s.messages);
+    }
+    log.info(
+      `会话文件里内嵌了 ${inline.length} 段对话，已拆到 .she/${SESSIONS_DIR}/<id>/${MESSAGES_FILE}；`
+      + `原文件备份: ${backup ?? '(原文件不存在)'}`,
+    );
+    // Publishes the thin index. Safe now: the transcripts are already on disk.
+    this.save();
+  }
+
+  /**
+   * Copy the index aside before the split rewrites it.
+   *
+   * A copy, not a rename and not a delete: until the thin index is published this file is the only
+   * place the full transcripts exist, so it must stay readable at its old path the whole time. The
+   * name is made unique for the same reason `quarantine()` does it — two splits in one millisecond
+   * must not land on top of each other and destroy the copy that is the point.
+   */
+  private backupBeforeSplit(): string | null {
+    if (!existsSync(this.path)) return null;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    let backup = `${this.path}.pre-split-${stamp}`;
+    for (let n = 1; existsSync(backup); n++) backup = `${this.path}.pre-split-${stamp}-${n}`;
+    copyFileSync(this.path, backup);
+    return backup;
+  }
+
+  /** Read every session's transcript back into memory and into `written`. */
+  /**
+   * 给每个会话装一个惰性的 `messages` 访问器。
+   *
+   * 为什么用访问器而不是"打开时再改字段"：调用方到处直接读 `session.messages`（选中会话、恢复
+   * agent、导出转写），改调用方是几十处；装一个访问器只有一处，而且语义完全一样（读到的是完整数组）。
+   *
+   * `written` 的记账也在这里补：只有真的读过那一条才知道"磁盘上现在是第几条、指纹对不对"，
+   * 没读过时按 count: -1 处理（= 不确定），于是下一次 update 会走整份重写而不是盲追加。
+   */
+  private attachLazyMessages(): void {
+    for (const s of this.data.sessions) {
+      const id = s.id;
+      let cached: LLMMessage[] | null = null;
+      Object.defineProperty(s, 'messages', {
+        configurable: true,
+        /*
+         * enumerable: true —— 这一点是必须的：`/api/sessions/:id` 这类接口是直接把会话对象
+         * JSON.stringify 出去的，不可枚举的属性会被**静默丢掉**（实测：subagent 检查脚本读到的
+         * detail 里没有 messages，10 条判据一起红）。索引快照那边用"逐键复制跳过 messages"，
+         * 所以可枚举不会把转写带进索引。
+         */
+        enumerable: true,
+        get: () => {
+          if (cached) return cached;
+          const { messages, count } = this.readMessages(id);
+          cached = messages;
+          this.written.set(id, { count, fp: count < 0 ? [] : messages.map(fingerprint) });
+          return cached;
+        },
+        set: (next: LLMMessage[]) => {
+          cached = next ?? [];
+          /* 写侧记账由 commitMessages 负责；这里只保证读回来的是刚写进去的那一份。 */
+        },
+      });
+      this.written.set(id, { count: -1, fp: [] });
+    }
+  }
+
+  /** 全量读（导出、迁移、测试用）。**不在 load() 里调用** —— 那是 OOM 的来源。 */
+  private loadMessages(): void {
+    for (const s of this.data.sessions) {
+      const { messages, count } = this.readMessages(s.id);
+      s.messages = messages;
+      this.written.set(s.id, {
+        count,
+        fp: count < 0 ? [] : messages.map(fingerprint),
+      });
+    }
+  }
+
+  /**
+   * Read one transcript.
+   *
+   * `count: -1` means "the file is not exactly what we can see" — a torn tail left by an
+   * interrupted append, or a file we could not open. The messages that CAN be read are kept (losing
+   * a whole conversation to a truncated last line is the failure this project already paid for
+   * once), and the next write rewrites that session's file instead of appending onto a half line.
+   */
+  private readMessages(id: string): { messages: LLMMessage[]; count: number } {
+    const file = this.messagesPath(id);
+    if (!existsSync(file)) return { messages: [], count: 0 };
+
+    let text: string;
+    try {
+      text = readFileSync(file, 'utf8');
+    } catch (err) {
+      log.warn(`读取会话 ${id} 的消息失败，将按不同步处理: ${(err as Error).message}`);
+      return { messages: [], count: -1 };
+    }
+
+    const messages: LLMMessage[] = [];
+    let torn = false;
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        messages.push(JSON.parse(line) as LLMMessage);
+      } catch {
+        torn = true;
+      }
+    }
+    if (torn) {
+      log.warn(`会话 ${id} 的消息文件末尾不完整（追加被中断），已保留能读的部分`);
+    }
+    return { messages, count: torn ? -1 : messages.length };
+  }
+
+  /**
+   * Replace one session's transcript as a whole — temp file, fsync, rename.
+   *
+   * Same rule as `state-file.ts`: the published name must never point at a half-written file. A
+   * crash in the middle leaves the previous transcript still readable and a `.tmp` beside it, which
+   * the next write overwrites rather than mistaking for state.
+   *
+   * The fsync is what makes the rename mean "this content is durable" instead of "this name
+   * exists" — the distinction a power cut in 2026-10-11 turned into a 21 MB file of NULs.
+   */
+  private writeMessages(id: string, messages: LLMMessage[]): void {
+    const file = this.messagesPath(id);
+    const text = messages.map((m) => JSON.stringify(m) + '\n').join('');
+    mkdirSync(dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      writeFileSync(tmp, text, 'utf8');
+      const fd = openSync(tmp, 'r+');
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(tmp, file);
+    } catch (err) {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        // Nothing further to do; the previous transcript is still in place.
+      }
+      throw err;
+    }
+    this.written.set(id, { count: messages.length, fp: messages.map(fingerprint) });
+  }
+
+  /**
+   * Add lines to the end of one session's transcript.
+   *
+   * This IS the fix: a turn adds one or two messages, so the cost is proportional to what changed
+   * instead of to the transcript. The previous code rewrote the whole store here — 571 ms of a
+   * blocked event loop for one tool result, which is what the user saw as the UI hanging on the
+   * last tool call.
+   *
+   * `JSON.stringify` never emits a raw newline (they are escaped), so one message is always exactly
+   * one line — which is what makes the file line-addressable at all.
+   */
+  private appendMessages(id: string, tail: LLMMessage[]): void {
+    const file = this.messagesPath(id);
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, tail.map((m) => JSON.stringify(m) + '\n').join(''), 'utf8');
+    const state = this.written.get(id) ?? { count: 0, fp: [] };
+    for (const m of tail) state.fp.push(fingerprint(m));
+    state.count = state.fp.length;
+    this.written.set(id, state);
+  }
+
+  /**
+   * Put `next` on disk for one session, choosing append over rewrite.
+   *
+   * Append is allowed only when the file provably holds a PREFIX of `next`: the same number of lines
+   * we last wrote, each fingerprint-identical to the one we have for it. Anything else — a rewind,
+   * an edited message, a file we could not fully read — rewrites that ONE session's jsonl (tens of
+   * KB to a few MB), never the index.
+   */
+  private commitMessages(id: string, next: LLMMessage[]): void {
+    const state = this.written.get(id);
+    if (!state || state.count < 0 || next.length < state.count) {
+      this.writeMessages(id, next);
+      return;
+    }
+    for (let i = 0; i < state.count; i++) {
+      if (fingerprint(next[i]) !== state.fp[i]) {
+        this.writeMessages(id, next);
+        return;
+      }
+    }
+    // Same transcript again (a turn tick with nothing new): writing anything would be pure cost.
+    if (next.length === state.count) return;
+    this.appendMessages(id, next.slice(state.count));
+  }
+
   /** Older chats had no directory and followed whichever project was open. */
   private pinMissingDirectories(): void {
     let changed = false;
@@ -339,14 +670,41 @@ export class SessionStore {
   }
 
   /**
-   * Persist.
+   * Persist the INDEX.
    *
-   * Validated before the file is touched: the alternative — writing state the
-   * loader would then repair — is how a healthy-looking `sessions.json` ends up
-   * holding fewer conversations than the user had. See `assertWritableSessions`.
+   * Metadata only — transcripts live in their own jsonl files (see `SESSIONS_DIR`). This is the
+   * other half of the fix: fifteen call sites rewrite this file on ordinary actions (create,
+   * activate, close, retitle, mark background), and every one of them used to rewrite every
+   * conversation with it. A 101 MB file becomes a few tens of KB.
+   *
+   * Validated before the file is touched: the alternative — writing state the loader would then
+   * repair — is how a healthy-looking `sessions.json` ends up holding fewer conversations than the
+   * user had. See `assertWritableSessions`.
    */
   private save(): void {
-    saveStateFile(this.path, this.data, { validate: assertWritableSessions });
+    saveStateFile(this.path, this.indexSnapshot(), { validate: assertWritableSessions });
+  }
+
+  /** This store's metadata as it goes on disk: every session without its `messages`. */
+  private indexSnapshot(): SessionStoreFile {
+    return {
+      schema_version: SCHEMA,
+      active_id: this.data.active_id,
+      sessions: this.data.sessions.map((s) => {
+        /*
+         * `messages` is dropped here and nowhere else — this projection is the split.
+         *
+         * **逐键复制并跳过 messages**：不能用 spread（`{ ...s }`），也不能解构 —— 两者都会**读**
+         * 这个属性，而它现在是惰性访问器，一读就把整条转写读进内存（那正是 OOM 的来源）。
+         */
+        const meta: Record<string, unknown> = {};
+        for (const k of Object.keys(s as unknown as Record<string, unknown>)) {
+          if (k === 'messages') continue;
+          meta[k] = (s as unknown as Record<string, unknown>)[k];
+        }
+        return meta as unknown as ChatSession;
+      }),
+    };
   }
 
   /**
@@ -447,14 +805,24 @@ export class SessionStore {
   ensure(id: string, opts?: { title?: string; directory?: string }): ChatSession {
     const existing = this.get(id);
     if (existing) return existing;
+    /*
+     * A transcript already on disk for this id (an index that failed to save, a crash between the
+     * jsonl write and the index write) is adopted rather than started over: the alternative is a
+     * file we know about and would append to on top of content we pretended was not there.
+     */
+    const onDisk = this.readMessages(id);
     const s: ChatSession = {
       id,
       title: opts?.title?.trim() || UNTITLED,
       created_at: nowIso(),
       updated_at: nowIso(),
-      messages: [],
+      messages: onDisk.messages,
       directory: opts?.directory || this.rootDir,
     };
+    this.written.set(id, {
+      count: onDisk.count,
+      fp: onDisk.count < 0 ? [] : onDisk.messages.map(fingerprint),
+    });
     this.data.sessions.unshift(s);
     this.save();
     return s;
@@ -481,6 +849,8 @@ export class SessionStore {
     if (opts?.parentId) s.parent_id = opts.parentId;
     if (opts?.background) s.background = true;
     this.data.sessions.unshift(s);
+    // A brand-new id: no transcript file yet, and the first messages arrive by append.
+    this.written.set(s.id, { count: 0, fp: [] });
     /*
      * A child must not steal whichever conversation the user is reading — and neither must a
      * session the AGENT created for itself.
@@ -526,6 +896,18 @@ export class SessionStore {
   /** Insert a session that already has an id (the other half of `extract`). */
   adopt(session: ChatSession): ChatSession {
     if (this.get(session.id)) throw new Error(`session already exists: ${session.id}`);
+    /*
+     * Validate BEFORE anything is written. `writeMessages` would otherwise create a directory for a
+     * record the index then refuses (a missing id, a duplicate) — a stray transcript directory that
+     * the next `ensure()` would happily adopt, i.e. a session nobody can list but that keeps
+     * growing.
+     */
+    assertWritableSessions({
+      schema_version: SCHEMA,
+      active_id: session.id,
+      sessions: [session, ...this.data.sessions],
+    });
+    this.writeMessages(session.id, session.messages);
     this.data.sessions.unshift(session);
     this.data.active_id = session.id;
     this.save();
@@ -538,12 +920,12 @@ export class SessionStore {
    * Deliberately NOT a loop over `create()`. That method is for a user starting a chat: it makes
    * the new session ACTIVE and rewrites the whole file. Importing 500 conversations through it
    * would therefore (a) leave the active session pointing at whichever import finished last —
-   * hijacking whatever the user was reading, (b) rewrite a growing JSON file 500 times, and
+   * hijacking whatever the user was reading, (b) write the index 500 times, and
    * (c) stamp every imported conversation with "now", destroying the original dates that are the
    * only reason the list is usable after a migration.
    *
-   * This writes once, keeps `active_id` untouched, preserves the original timestamps, and puts the
-   * imported conversations at the top in date order so the list reads naturally.
+   * This writes the index once, keeps `active_id` untouched, preserves the original timestamps, and
+   * puts the imported conversations at the top in date order so the list reads naturally.
    */
   importMany(items: ImportedConversation[]): ChatSession[] {
     /*
@@ -584,7 +966,17 @@ export class SessionStore {
     if (anyDated) {
       created.sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0));
     }
-    this.data.sessions.unshift(...created);    this.save();
+    /*
+     * Imported transcripts go to their own files. They arrive in bulk (up to the import cap), so
+     * they pay one full write each exactly once instead of living in the index forever and being
+     * rewritten by every unrelated save.
+     */
+    for (const s of created) {
+      if (s.messages.length > 0) this.writeMessages(s.id, s.messages);
+      else this.written.set(s.id, { count: 0, fp: [] });
+    }
+    this.data.sessions.unshift(...created);
+    this.save();
     return created;
   }
 
@@ -598,6 +990,12 @@ export class SessionStore {
     if (typeof patch.directory === 'string' && patch.directory.trim()) s.directory = patch.directory;
     if (Array.isArray(patch.messages)) {
       s.messages = patch.messages;
+      /*
+       * The transcript goes to its own file — appended when it is the old transcript plus new
+       * turns, rewritten when it is not (a rewind, an edited message). Either way only THAT
+       * session's file is touched; the index below carries no messages at all.
+       */
+      this.commitMessages(id, patch.messages);
       /*
        * Only name an UNNAMED session. Overwriting unconditionally renamed anything a caller had
        * deliberately titled, because this branch runs on every transcript persist — not just once.
@@ -645,6 +1043,13 @@ export class SessionStore {
     if (this.data.active_id === id) {
       this.data.active_id = this.data.sessions[0]?.id ?? null;
     }
+    this.written.delete(id);
+    /*
+     * The transcript goes with the record. Leaving it behind would be worse than clutter: `ensure()`
+     * adopts an orphaned transcript, so a deleted conversation could come back the next time a
+     * client addressed its id.
+     */
+    rmSync(this.messagesPath(id), { force: true });
     this.save();
   }
 

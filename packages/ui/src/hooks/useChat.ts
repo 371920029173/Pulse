@@ -264,6 +264,13 @@ export function useChat(sessionId?: string | null) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   /**
+   * 这一轮的"生命迹象"：上次有动静多久以前、当时在等什么、按在等什么算出来的期望静默。
+   *
+   * `running` 一个 bool 分不开"在跑"与"卡死"——2026-11-22 实测：父轮次等子任务，子任务 13 分钟
+   * 一条事件都没写，界面一直转。所以除了 loading 还要留着这三个数，界面据此说清"在等谁"。
+   */
+  const [liveness, setLiveness] = useState<{ ageMs: number; expectedMs: number; phase: string } | null>(null);
+  /**
    * 「我正在看的这个会话在别处跑着」—— 和 isLoading 分开。
    *
    * isLoading 是**这一轮由本窗口发起**、驱动发送/停止按钮的；把它当成"会话在跑"用会误伤输入区
@@ -785,6 +792,19 @@ export function useChat(sessionId?: string | null) {
     })();
   };
 
+  /** 整份生命迹象（/api/chat/running 已经带着 ageMs / phase / expectedMs / loadFactor）。 */
+  const serverLiveness = useCallback(async (): Promise<
+    { running: boolean; ageMs: number; phase: string; expectedMs: number } | null
+  > => {
+    const sid = sidRef.current;
+    if (!sid) return null;
+    try {
+      return await fetchJSON(withSid('/api/chat/running', sid));
+    } catch {
+      return null;
+    }
+  }, []);
+
   const serverTurnRunning = useCallback(async (): Promise<boolean | null> => {
     const sid = sidRef.current;
     if (!sid) return null;
@@ -841,6 +861,7 @@ export function useChat(sessionId?: string | null) {
     abortRef.current?.abort();
     abortRef.current = null;
     setIsLoading(false);
+    setLiveness(null);
   }, []);
 
   /**
@@ -1265,6 +1286,7 @@ export function useChat(sessionId?: string | null) {
     abortRef.current?.abort();
     abortRef.current = null;
     setIsLoading(false);
+    setLiveness(null);
     // Tell the server to abort the turn too — otherwise the agent kept running
     // (and billing tokens) after the browser disconnected.
     void fetchJSON(withSid('/api/chat/stop'), {
@@ -1435,15 +1457,32 @@ export function useChat(sessionId?: string | null) {
   useEffect(() => {
     const tick = async () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      if (abortRef.current) return;
       const sid = sidRef.current;
       if (!sid) return;
-      const running = await serverTurnRunning();
-      if (running !== true) return;
-      if (sidRef.current !== sid || abortRef.current) return;
+      const live = await serverLiveness();
+      if (!live || live.running !== true) {
+        setLiveness(null);
+        return;
+      }
+      if (sidRef.current !== sid) return;
+      /*
+       * 有本地流时也要更新生命迹象：2026-11-22 实测父轮次等子任务 13 分钟无事件，
+       * 界面一直转 —— 卡死横幅靠的就是这组数。以前 abortRef 非空就直接 return，
+       * 于是「盯着看的这一轮」永远刷不出横幅，只对「刷新后无流可跟」那条路有效。
+       *
+       * 接上流 / 把 isLoading 拨真仍然只在没有本地流时做：有流时它自己就是权威，
+       * 再 armFollow 会抢掉正在写的气泡。
+       */
+      setLiveness({ ageMs: live.ageMs, expectedMs: live.expectedMs, phase: live.phase });
+      if (abortRef.current) return;
       setIsLoading(true);
       armFollowRef.current(sid, { skipPull: true });
     };
+    /*
+     * 立即跑一次：刷新之后这个窗口没有流可跟，而服务端可能还在跑同一轮。
+     * 只在 8 秒后才发现，体感就是"刷新完一片空白、过了好几秒才动"。
+     */
+    void tick();
     const timer = window.setInterval(() => { void tick(); }, 8_000);
     const onFocus = () => { void tick(); };
     window.addEventListener('focus', onFocus);
@@ -1451,7 +1490,7 @@ export function useChat(sessionId?: string | null) {
       window.clearInterval(timer);
       window.removeEventListener('focus', onFocus);
     };
-  }, [serverTurnRunning]);
+  }, [serverLiveness]);
 
   const armFollow = useCallback((sid: string, opts?: { skipPull?: boolean }) => {
     if (followRef.current) { clearInterval(followRef.current); followRef.current = null; }
@@ -1569,6 +1608,7 @@ export function useChat(sessionId?: string | null) {
   return {
     messages,
     isLoading,
+    liveness,
     viewRunning,
     latestKBResult,
     toolProgress,

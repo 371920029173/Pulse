@@ -60,13 +60,17 @@ function jsonResponse(data: unknown) {
   };
 }
 
-function installFetch() {
+function installFetch(opts: {
+  liveness?: { running: boolean; ageMs: number; phase: string; expectedMs: number };
+} = {}) {
   const streams: ReturnType<typeof sseStream>[] = [];
   const bodies: unknown[] = [];
   vi.mocked(fetch).mockImplementation((async (input: unknown, init?: { body?: string }) => {
     const url = String(input);
     if (url.startsWith('/api/chat/history')) return jsonResponse({ messages: [] });
-    if (url.startsWith('/api/chat/running')) return jsonResponse({ running: false });
+    if (url.startsWith('/api/chat/running')) {
+      return jsonResponse(opts.liveness ?? { running: false, ageMs: 0, phase: 'idle', expectedMs: 15_000 });
+    }
     if (url.startsWith('/api/chat')) {
       bodies.push(init?.body ? JSON.parse(init.body) : null);
       const s = sseStream();
@@ -211,3 +215,5 @@ describe('回复不能被静默截断', () => {
     expect(v.text()).toContain('重试后的回答');
   });
 });
+
+

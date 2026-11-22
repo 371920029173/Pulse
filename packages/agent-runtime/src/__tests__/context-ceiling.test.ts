@@ -5,8 +5,11 @@
  * 上限就整条会话不可用 —— 提示词原样发出、模型端 4xx、`failTurn` 归成"模型端错误"、重试必然同样
  * 失败而历史只会更长。
  *
- * 修法有两半，每一半都有反面：阈值那半靠"我们猜的窗口"（猜大了就轮不到它），溢出那半靠模型端
- * 自己说话。每一条断言都对应一个具体的失效方式：
+ * 2026-11-22 起修法只剩**一条**：唯一的自动触发点是模型端自己说"太长"。本地按估算先压的那条路
+ * 已删除 —— 它按一个我们猜的窗口算，猜错就把健康会话压掉（实测模型接受 53.9 万 token，却被按
+ * 12.8 万判断，一次折叠掉 13,864 条原文）。所以下面每条"压过之后"的用例，都要先让桩拒一次请求：
+ * 那正是它该有的时序（模型报超限 → 压极早期的一段 → 其余原样重发）。每一条断言都对应一个具体的
+ * 失效方式：
  *
  *   - 切点必须落在 assistant 上（切在 user 上 = 连续两条 user = 请求不合法，救援代码自己弄坏会话）
  *   - 摘要必须**冻结**（每轮重算 = 每轮改前缀 = 每轮全价，见 docs/context-and-caching.md）
@@ -33,6 +36,7 @@ import {
   fingerprint,
   isContextOverflowError,
   keepTokensFor,
+  overflowKeepTokens,
   retrievalAnchors,
   toolResultBudgetChars,
   digestSourceBudget,
@@ -293,15 +297,19 @@ describe('溢出分类：既能兜住，也不误伤', () => {
   });
 });
 
-describe('到阈值就压，而且压完是稳定的前缀', () => {
+describe('模型端说太长才压（本地不再估算），压完是稳定的前缀', () => {
   it('压一次：请求里出现摘要、最早的轮次离开请求、盘上转写一条不少', async () => {
     const p = new StubProvider();
+    /* 本地不再估算：唯一能触发压缩的事实是模型端说"太长"，所以先拒一次。 */
+    p.overflowLeft = 1;
     const a = makeAgent(p);
     fillBulk(a, 12);
     const before = a.getHistory().length;
 
     await a.chat('hello');
 
+    assert.equal(p.sent.length, 2, '第一次被拒，第二次是压缩后的重发');
+    assert.ok(!hasDigest(p.sent[0]), '第一次发的是原样的请求（本地不估算，不会提前压）');
     const last = p.sent[p.sent.length - 1];
     assert.ok(hasDigest(last), '请求里应该有一份压缩摘要');
     assert.ok(!last.some((m) => m.content.startsWith('block 0 ')), '被折叠的早先轮次不该还在请求里');
@@ -316,6 +324,8 @@ describe('到阈值就压，而且压完是稳定的前缀', () => {
 
   it('摘要冻结：下一轮逐字节复用同一份，不重算', async () => {
     const p = new StubProvider();
+    /* 本地不再估算：唯一能触发压缩的事实是模型端说"太长"，所以先拒一次。 */
+    p.overflowLeft = 1;
     const a = makeAgent(p);
     fillBulk(a, 12);
     await a.chat('one');
@@ -336,7 +346,7 @@ describe('到阈值就压，而且压完是稳定的前缀', () => {
     );
   });
 
-  it('没到阈值时请求逐字节不变（压缩不许提前动手）', async () => {
+  it('没被拒时请求逐字节不变（本地不估算，压缩不许提前动手）', async () => {
     const p = new StubProvider();
     const a = makeAgent(p);
     a.setHistory([
@@ -357,6 +367,8 @@ describe('到阈值就压，而且压完是稳定的前缀', () => {
   it('摘要太短就退回机械提取，并如实标注来源', async () => {
     const p = new StubProvider();
     p.digestReply = '太短';
+    /* 本地不再估算：唯一能触发压缩的事实是模型端说"太长"，所以先拒一次。 */
+    p.overflowLeft = 1;
     const a = makeAgent(p);
     fillBulk(a, 12);
     await a.chat('hello');
@@ -366,6 +378,7 @@ describe('到阈值就压，而且压完是稳定的前缀', () => {
 
   it('新建的 agent（重启）复用同一条会话的摘要', async () => {
     const p1 = new StubProvider();
+    p1.overflowLeft = 1;
     const a1 = makeAgent(p1);
     fillBulk(a1, 12);
     await a1.chat('one');
@@ -383,7 +396,7 @@ describe('到阈值就压，而且压完是稳定的前缀', () => {
 });
 
 describe('关掉就是关掉：开关管住两条自动路径', () => {
-  it('阈值那条不压', async () => {
+  it('没被拒就一个字都不压（本地不再估算）', async () => {
     const p = new StubProvider();
     const a = makeAgent(p, 'sess-off', { context: { autoCompact: false } });
     fillBulk(a, 12);
@@ -434,6 +447,38 @@ describe('模型端拒绝时的兜底：压一次再发', () => {
     assert.equal(a.getContextStatus().compaction?.reason, 'overflow');
   });
 
+  it('【关键】折完必须真的装进窗口（切点按"发出去的那一份"算，不按原始历史算）', async () => {
+    /*
+     * 现实原型（2026-11-22 本会话）：原始历史 3,035,520 tokens，而同一个请求因为工具结果按预算
+     * 截断只有 919,602 —— 相差 3.3 倍。按原始量选切点，"折掉 40%"在请求上只省了 41,000，
+     * 下一轮立刻又撞墙（用户问"这才多少？怎么又压缩一次"）。
+     */
+    const p = new StubProvider();
+    p.overflowLeft = 1;
+    const a = makeAgent(p, 'sess-fold-sized', { llm: { contextWindow: 40_000 } });
+    const bulk: LLMMessage[] = [];
+    for (let i = 0; i < 8; i++) {
+      bulk.push({ role: 'user', content: `step ${i}` });
+      bulk.push({
+        role: 'assistant',
+        content: '',
+        tool_calls: [{ id: `c${i}`, type: 'function', function: { name: 'shell', arguments: '{}' } }],
+      } as LLMMessage);
+      /* 单条 2 万字符 ≈ 5.8k tokens：比窗口小，折几条就能装下；单条就超过整个窗口那种病态形状不该拿来当判据。 */
+      bulk.push({ role: 'tool', content: 'x'.repeat(20_000) });
+    }
+    a.setHistory(bulk);
+
+    await a.chat('hello');
+
+    const c = a.getContextStatus().compaction;
+    assert.ok(c, '必须压过一次');
+    assert.ok(c!.afterTokens < c!.beforeTokens * 0.75,
+      `折完要明显变小：${c!.beforeTokens} → ${c!.afterTokens}`);
+    assert.ok(c!.afterTokens <= 40_000,
+      `折完必须装进 40k 窗口，实际 ${c!.afterTokens}`);
+  });
+
   it('压不动第二次时不再压：请求次数有界，失败也是诚实的', async () => {
     const p = new StubProvider();
     p.overflowLeft = 5;
@@ -443,8 +488,12 @@ describe('模型端拒绝时的兜底：压一次再发', () => {
      * 的东西（正确地拒绝）。要测"两次压缩、第二次切得更深"，就得让窗口停在 20 万。
      */
     p.overflowText = 'This prompt is too long. Please reduce the length of the messages.';
-    const a = makeAgent(p, 'sess-overflow', { llm: { contextWindow: 200_000 } });
-    fillBulk(a, 12);
+    /*
+     * 窗口用默认的 40k：溢出兜底现在保留"窗口的 75%"（第二次 50%），历史必须比那还大才切得动；
+     * 40 块 ≈ 11 万 tokens，两刀都有东西可折。
+     */
+    const a = makeAgent(p, 'sess-overflow');
+    fillBulk(a, 40);
 
     const reply = await a.chat('hello');
 
@@ -535,6 +584,8 @@ describe('分类账：窗口被谁吃掉了', () => {
 
   it('分类账加起来等于 reported 的 usedTokens（面板上两处不能互相矛盾）', async () => {
     const p = new StubProvider();
+    /* 本地不再估算：唯一能触发压缩的事实是模型端说"太长"，所以先拒一次。 */
+    p.overflowLeft = 1;
     const a = makeAgent(p);
     fillBulk(a, 12);
     await a.chat('hello');
@@ -550,6 +601,8 @@ describe('分类账：窗口被谁吃掉了', () => {
 describe('压缩不再等于丢失：原文落盘 + 抬头给路径', () => {
   it('被折叠的那一段能读回来，路径写在摘要抬头里', async () => {
     const p = new StubProvider();
+    /* 本地不再估算：唯一能触发压缩的事实是模型端说"太长"，所以先拒一次。 */
+    p.overflowLeft = 1;
     const a = makeAgent(p);
     fillBulk(a, 12);
     await a.chat('hello');
@@ -566,6 +619,8 @@ describe('压缩不再等于丢失：原文落盘 + 抬头给路径', () => {
 
   it('路径跟着摘要一起冻结：第二轮逐字节不变', async () => {
     const p = new StubProvider();
+    /* 本地不再估算：唯一能触发压缩的事实是模型端说"太长"，所以先拒一次。 */
+    p.overflowLeft = 1;
     const a = makeAgent(p);
     fillBulk(a, 12);
     await a.chat('one');
@@ -691,9 +746,10 @@ describe('取回锚点：压过的内容怎么找回来', () => {
 
   it('抬头里列出来，并跟着摘要一起冻结', async () => {
     const p = new StubProvider();
+    p.overflowLeft = 1;
     const a = makeAgent(p);
     const bulk: LLMMessage[] = [];
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 40; i++) {
       bulk.push({ role: 'user', content: `改 ${'packages/x/file' + i}.ts 的时候出错：block ${i} ` + 'x'.repeat(9_900) });
       bulk.push({ role: 'assistant', content: `Error: boom ${i}` });
     }
@@ -704,11 +760,11 @@ describe('取回锚点：压过的内容怎么找回来', () => {
     assert.match(digest, /这些串在原文里真的出现过/, '要给出取回锚点的入口');
     assert.match(digest, /packages\/x\/file\d+\.ts/, '要认出被折叠段里的文件路径');
     /*
-     * 断言 file9 而不是 file11：保留量是"最近 ≈4000 token"（夹在 4k–8k），最多也就 8000 token
-     * ≈ 2.8 个 9.9k 字符的块 —— 所以 11 号在**保留的尾巴**里、根本没被折叠，它不该出现在锚点表里。
-     * 9 号则一定落在被折叠的那一段里（保留下限 4k token 也够不着它）。
+     * 保留目标现在跟着窗口走（40k 窗口 → 留 30k ≈ 最后 10 块），所以被折叠的是最早那 ≈30 块、
+     * 尾巴原样保留。断言因此落在两头：file39 一定还在尾巴里（不该出现在"被折叠段"的锚点表），
+     * 而折叠段里必然有文件路径被认出来。
      */
-    assert.match(digest, /file9\.ts/, '被折叠段里较晚出现的那个文件应该在锚点里');
+    assert.doesNotMatch(digest, /file39\.ts/, '尾巴里的文件不该算进"被折叠段"的锚点表');
     await a.chat('again');
     const again = p.sent.at(-1)?.find((m) => m.content.startsWith(DIGEST_MARK))?.content ?? '';
     assert.equal(again, digest, '锚点表也属于冻结的前缀');
@@ -716,6 +772,8 @@ describe('取回锚点：压过的内容怎么找回来', () => {
 
   it('没抽出可用的锚点时不印空表', async () => {
     const p = new StubProvider();
+    /* 本地不再估算：唯一能触发压缩的事实是模型端说"太长"，所以先拒一次。 */
+    p.overflowLeft = 1;
     const a = makeAgent(p);
     fillBulk(a, 12);
     await a.chat('hello');
@@ -752,6 +810,7 @@ describe('取回率：这条路到底有没有人走', () => {
       'sess-retrieval',
     );
     (a as unknown as { provider: LLMProvider }).provider = p;
+    p.overflowLeft = 1;
     fillBulk(a, 12);
     await a.chat('压一次');
     const path = a.getContextStatus().compaction?.sourcePath;
@@ -771,6 +830,7 @@ describe('压缩经济学：省下的按轮数累计，付出的是真实未命�
   it('provider 不报缓存拆分时，如实说"还没量到"（不拿估计冒充实测）', async () => {
     const p = new StubProvider();
     // 刻意**不开** reportCacheMiss：这类端点（不报缓存拆分的）就是这条分支要覆盖的。
+    p.overflowLeft = 1;
     const a = makeAgent(p, 'sess-econ');
     fillBulk(a, 12);
 
@@ -789,6 +849,7 @@ describe('压缩经济学：省下的按轮数累计，付出的是真实未命�
   it('provider 报了缓存拆分时，付出与净值都对得上', async () => {
     const p = new StubProvider();
     p.reportCacheMiss = true;
+    p.overflowLeft = 1;
     const a = makeAgent(p, 'sess-econ2');
     fillBulk(a, 12);
     await a.chat('一');
@@ -827,6 +888,8 @@ describe('预算租借：离天花板越近，一条结果能带进来的越少'
 
   it('状态里给出这一刻的预算', async () => {
     const p = new StubProvider();
+    /* 本地不再估算：唯一能触发压缩的事实是模型端说"太长"，所以先拒一次。 */
+    p.overflowLeft = 1;
     const a = makeAgent(p);
     fillBulk(a, 12);
     await a.chat('一');
@@ -864,6 +927,7 @@ describe('机械摘录：用户说过的每一句都别丢', () => {
 describe('盘上那份记录不会被悄悄换掉', () => {
   it('压缩记录坏了就挪到一边（不删），下次重新压', async () => {
     const p1 = new StubProvider();
+    p1.overflowLeft = 1;
     const a1 = makeAgent(p1);
     fillBulk(a1, 12);
     await a1.chat('one');
@@ -890,6 +954,29 @@ describe('盘上那份记录不会被悄悄换掉', () => {
  * 1467 字符 —— 保留量被绝对值上限 8000 token 钉死（0.8% 的窗口），摘要取样也只读到 48k 字符
  * （14,192,101 字节原文的 0.3%）。这两条现在都必须跟着窗口走。
  */
+describe('溢出兜底留多少：30k 起（用户 2026-11-22 定的数）', () => {
+  it('小窗口走 30k 地板', () => {
+    assert.equal(overflowKeepTokens(40_000), 30_000);
+    assert.equal(overflowKeepTokens(128_000), 30_000);
+  });
+
+  it('窗口很大时按 3% 长（1M → 30k，2M → 60k）', () => {
+    assert.equal(overflowKeepTokens(1_000_000), 30_000);
+    assert.equal(overflowKeepTokens(2_000_000), 60_000);
+  });
+
+  it('第二次减半但仍有 15k 地板，且一定更小', () => {
+    assert.equal(overflowKeepTokens(40_000, 2), 15_000);
+    assert.equal(overflowKeepTokens(2_000_000, 2), 30_000);
+    assert.ok(overflowKeepTokens(2_000_000, 2) < overflowKeepTokens(2_000_000, 1));
+  });
+
+  it('40k 窗口下 30k 地板仍小于窗口（否则一刀切不动）', () => {
+    assert.ok(overflowKeepTokens(40_000) < 40_000);
+    void keepTokensFor;
+  });
+});
+
 describe('压缩不狠：保留量与摘要取样都跟着窗口走', () => {
   it('1M 窗口要留住 5%（不再是 8000 的绝对值上限）', () => {
     assert.equal(keepTokensFor(1_000_000), 50_000);

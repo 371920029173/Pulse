@@ -1,5 +1,6 @@
 import { mapScope, mapTree, mapVerify } from '@she/map';
 import { createServer } from 'node:http';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import os from 'node:os';
 import { readFileSync, writeFileSync, existsSync, statSync, mkdirSync, readdirSync, unlinkSync, appendFileSync, rmSync, copyFileSync, cpSync, renameSync, openSync, readSync, closeSync } from 'node:fs';
 import { join, extname, resolve, dirname, basename, relative, isAbsolute, sep } from 'node:path';
@@ -3653,8 +3654,35 @@ const STREAM_PERSIST_MS = 10_000;
     sendJSON(res, { ok: true, stopped, owner });
   });
 
+  /*
+   * 事件循环延迟采样：负载倍率只当**倍率**，不当判据。
+   *
+   * p99 < 50 ms 视为"我们这侧没拖后腿"（倍率 1）；越高越说明是机器在忙而不是模型慢，阈值跟着放宽，
+   * 最多 3 倍。不引第三方依赖，Node 自带 perf_hooks。
+   */
+  const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+  loopDelay.enable();
+  const loadFactor = (): number => {
+    const p99Ms = Number(loopDelay.percentile(99)) / 1e6;
+    if (!Number.isFinite(p99Ms) || p99Ms <= 50) return 1;
+    return Math.min(3, Math.round((p99Ms / 50) * 10) / 10);
+  };
+
   router.get('/api/chat/running', (req, res) => {
-    sendJSON(res, { running: agentFor(req, undefined, { createIfMissing: false }).isRunning() });
+    /*
+     * `running` 一个 bool 分不开"在跑"和"卡死"（2026-11-22 实测：子任务 13 分钟没动静，界面一直转）。
+     * 这里一并回生命迹象：上次事件多久以前、当时在等什么、按"在等什么"算出来的期望静默。
+     * 界面拿 ageMs 与 expectedMs 判三态；**服务端不替用户杀** —— 静默拒绝最坏，误杀正在跑的
+     * 子任务同样坏。
+     */
+    const agent = agentFor(req, undefined, { createIfMissing: false });
+    const live = agent.getLiveness();
+    const factor = loadFactor();
+    /*
+     * 期望静默 × 负载倍率：机器自己卡住时不能怪模型。界面拿 `expectedMs` 判三态
+     * （> 2× = stalled，> 6× = dead），它已经含了这个倍率，所以界面不需要知道 CPU 的事。
+     */
+    sendJSON(res, { ...live, expectedMs: Math.round(live.expectedMs * factor), loadFactor: factor });
   });
 
   router.get('/api/chat/pending-confirm', (req, res) => {

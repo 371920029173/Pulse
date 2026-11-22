@@ -13,7 +13,7 @@ import { loadShortcuts, matchesChord, type ShortcutMap } from '../lib/shortcuts'
 import { AskCard } from './AskCard';
 import { SKILL_PROFILES, type SkillProfileId } from '../lib/skills';
 import { highlight } from '../lib/highlight';
-import { loadDraft, saveDraft } from '../lib/draft';
+import { clearDraft, loadDraft, saveDraft } from '../lib/draft';
 
 export type { SkillProfileId } from '../lib/skills';
 
@@ -44,6 +44,11 @@ const THINK_LEVELS: { id: ThinkingLevel; short: string; title: string }[] = [
 interface ChatProps {
   messages: ChatMessage[];
   isLoading: boolean;
+  /**
+   * 服务端报的生命迹象（可选）。给了就在"静默超预期"时显示一条横幅 ——
+   * 文字复用已有的 i18n 键，不新增硬编码中文（check:i18n 是棘轮）。
+   */
+  liveness?: { ageMs: number; expectedMs: number; phase: string } | null;
   /** 我正在看的这个会话在别处跑着（只用于空历史时的提示，不影响发送/停止）。 */
   viewRunning?: boolean;
   /** tool_call_id -> progress line for a call that has not returned yet (a blocked shell_wait). */
@@ -55,8 +60,6 @@ interface ChatProps {
   onDraftConsumed?: () => void;
   /** Title of the active conversation, shown in the header. */
   sessionTitle?: string | null;
-  /** 上一轮长时间没有进展（看门狗判定）—— 提示条据此出现。 */
-  /** 刚才有一次发送被"上一轮还在进行"挡住了 —— 必须让用户看见。 */
   /** 草稿按会话分键存在 localStorage；关掉窗口再回来还在。 */
   draftKey?: string | null;
   /**
@@ -925,6 +928,7 @@ function attachmentDisplayName(name: string): string {
 export function Chat({
   messages,
   isLoading,
+  liveness,
   viewRunning = false,
   toolProgress,
   pendingConfirm,
@@ -971,11 +975,41 @@ export function Chat({
    * （sessionStorage 的生命周期就是那个窗口，正是要修的行为），按会话分键，
    * 切回来时把草稿放回输入框；发送后 input 变空，saveDraft 顺手把键删掉。
    */
+  /*
+   * 草稿跟着会话走 —— 但**切键那一帧不保存**。
+   *
+   * 2026-11-22 用户报「刷新之后正在打的那段没了」。原因是两个 effect 在会话 id 到位的那一帧抢
+   * 同一把键：加载 effect 先把草稿读进输入框，紧随其后的保存 effect 手里的 input 还是上一帧的
+   * 空串，于是 saveDraft 把刚读到的那把键**删掉**了（空文本 = 删除这个键）。下一帧才写回去，而
+   * 中间任何一次卸载（刷新、崩溃、切会话）都会让草稿真的消失。
+   *
+   * 所以键一变，这一帧只负责"换草稿"；保存要等键稳定之后随输入走。
+   */
+  const committedKeyRef = useRef<string | null | undefined>(undefined);
   useEffect(() => {
-    setInput(loadDraft(draftKey));
+    const incoming = loadDraft(draftKey);
+    const prev = committedKeyRef.current;
+    /*
+     * 从"还没有会话"切到"有会话"：会话 id 是异步拿到的，用户可能在它到之前就打了字，那份草稿
+     * 落在 default 键下。搬过去，别让它在切键的一瞬间掉地上。
+     */
+    if ((prev === undefined || prev === null) && draftKey) {
+      const orphan = loadDraft(null);
+      if (orphan && !incoming) {
+        saveDraft(draftKey, orphan);
+        clearDraft(null);
+        setInput(orphan);
+        return;
+      }
+    }
+    setInput(incoming);
   }, [draftKey]);
 
   useEffect(() => {
+    if (committedKeyRef.current !== draftKey) {
+      committedKeyRef.current = draftKey;
+      return;
+    }
     saveDraft(draftKey, input);
   }, [draftKey, input]);
   const [dragging, setDragging] = useState(false);
@@ -1743,6 +1777,23 @@ export function Chat({
               ))}
               {attachBusy ? <div className={`${styles.attachChip} ${styles.attachBusy}`}>{t('上传中…')}</div> : null}
               {attachError ? <div className={styles.attachError}>{attachError}</div> : null}
+            </div>
+          ) : null}
+
+          {/*
+           * 卡死横幅必须在 inputRow *上面*：塞进纸夹/输入框/停止按钮那一行会把横幅挤成
+           * 竖条，输入区被挤扁。文案也不复用「上一轮还在进行」——那是拒发提示，这里是
+           * 这一轮自己静默超时。
+           */}
+          {isLoading && liveness && liveness.ageMs > liveness.expectedMs * 2 ? (
+            <div className={styles.noticeBar} role="status">
+              <span>
+                {t('这一轮很久没有动静，可能卡住了')}
+                {` · ${liveness.phase} · ${Math.round(liveness.ageMs / 1000)}s / ${Math.round(liveness.expectedMs / 1000)}s`}
+              </span>
+              <button type="button" className={styles.noticeAction} onClick={onStop}>
+                {t('停止')}
+              </button>
             </div>
           ) : null}
 

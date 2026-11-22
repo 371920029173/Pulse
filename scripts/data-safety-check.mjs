@@ -84,15 +84,38 @@ const record = (name, pass, detail) => {
  * nothing to do with data loss — which trains people to just re-record the
  * expectation. What must never change is the conversations themselves.
  */
-function sessionFingerprint(parsed) {
+function transcriptOnDisk(ws, id) {
+  /*
+   * 转写与状态目录同级：`.she/sessions/<id>.jsonl`。
+   * `sessions/<id>/` 是**状态目录**（compaction.json / runs/），check:session 钉着它搬会话时不动，
+   * 所以转写不能住进去。
+   */
+  const file = join(ws, '.she', 'sessions', `${id}.jsonl`);
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line.trim())
+    .map((line) => { try { return JSON.parse(line); } catch { return null; } })
+    .filter(Boolean);
+}
+/**
+ * 0.3 起索引里不再有 messages：转写在 .she/sessions/<id>.jsonl（与状态目录同级）。
+ * 不从这里读回来，这个指纹会对一个健康的存储报 0 条消息 —— 正是它要防的那种误报。
+ */
+function sessionFingerprint(parsed, ws) {
   const sessions = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
-  return JSON.stringify(sessions.map((s) => ({
+  return JSON.stringify(sessions.map((s) => {
+    const messages = Array.isArray(s.messages) && s.messages.length
+      ? s.messages
+      : (ws ? transcriptOnDisk(ws, s.id) : []);
+    return {
     id: s.id,
     title: s.title,
-    messageCount: Array.isArray(s.messages) ? s.messages.length : 0,
-    firstMessage: Array.isArray(s.messages) && s.messages[0] ? s.messages[0].content : null,
+    messageCount: messages.length,
+    firstMessage: messages[0] ? messages[0].content : null,
     closed: s.closed ?? false,
-  })).sort((a, b) => String(a.id).localeCompare(String(b.id))));
+  };
+  }).sort((a, b) => String(a.id).localeCompare(String(b.id))));
 }
 
 /** Build a workspace with a pre-seeded session store (or none). */
@@ -232,9 +255,9 @@ console.log('\n数据安全回归（会启动真实服务，用临时工作区�
 {
   const ws = makeWorkspace('empty', EMPTY_SESSIONS('空会话但存在'));
   const file = join(ws, '.she', 'sessions.json');
-  const before = sessionFingerprint(JSON.parse(readFileSync(file, 'utf8')));
+  const before = sessionFingerprint(JSON.parse(readFileSync(file, 'utf8')), ws);
   const { healthy } = await bootOnce(ws);
-  const after = existsSync(file) ? sessionFingerprint(JSON.parse(readFileSync(file, 'utf8'))) : null;
+  const after = existsSync(file) ? sessionFingerprint(JSON.parse(readFileSync(file, 'utf8')), ws) : null;
   record(
     '「有会话但没消息」不被覆盖（曾因此丢过 299KB 历史）',
     healthy && after === before,
@@ -247,9 +270,9 @@ console.log('\n数据安全回归（会启动真实服务，用临时工作区�
 {
   const ws = makeWorkspace('full', WITH_MESSAGES);
   const file = join(ws, '.she', 'sessions.json');
-  const before = sessionFingerprint(JSON.parse(readFileSync(file, 'utf8')));
+  const before = sessionFingerprint(JSON.parse(readFileSync(file, 'utf8')), ws);
   const { healthy } = await bootOnce(ws);
-  const after = existsSync(file) ? sessionFingerprint(JSON.parse(readFileSync(file, 'utf8'))) : null;
+  const after = existsSync(file) ? sessionFingerprint(JSON.parse(readFileSync(file, 'utf8')), ws) : null;
   record('有消息的会话保持原样', healthy && after === before, after === before ? '' : `内容被改写了: ${before} -> ${after}`);
   removeTempDir(ws);
 }
@@ -383,7 +406,8 @@ console.log('\n数据安全回归（会启动真实服务，用临时工作区�
 
   const { healthy } = await bootOnce(ws);
   const after = JSON.parse(readFileSync(file, 'utf8'));
-  const keptMessage = JSON.stringify(after).includes('老版本的重要内容');
+  const keptMessage = JSON.stringify(after).includes('老版本的重要内容')
+    || transcriptOnDisk(ws, 's1').some((m) => m && m.content === '老版本的重要内容');
   const quarantined = readdirSync(join(ws, '.she')).filter((f) => f.includes('.unusable-'));
   const bumped = after.schema_version !== 'she-sessions/0.1';
 
@@ -427,7 +451,7 @@ console.log('\n数据安全回归（会启动真实服务，用临时工作区�
   const file = join(ws, '.she', 'sessions.json');
   const only = (parsed, ids) => sessionFingerprint({
     sessions: (parsed?.sessions ?? []).filter((s) => ids.includes(s.id)),
-  });
+  }, ws);
 
   const stub = createServer((req, res) => {
     const chunks = [];
@@ -891,7 +915,9 @@ if (process.platform === 'win32') {
    */
   const onDisk = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
   const writable = Array.isArray(onDisk?.sessions)
-    && onDisk.sessions.every((s) => typeof s.id === 'string' && s.id && Array.isArray(s.messages));
+    && onDisk.sessions.every((s) => typeof s.id === 'string' && s.id
+      /* 0.3 起索引里没有 messages；有就仍然必须经得起加载器读回，没有才是正常形状。 */
+      && (s.messages === undefined || Array.isArray(s.messages)));
   record(
     '服务自己写的 sessions.json 是「能原样读回」的形状（没有加载器会丢掉的记录）',
     healthy && writable,

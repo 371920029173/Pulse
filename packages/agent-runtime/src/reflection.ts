@@ -106,7 +106,14 @@ export type DriftSignalKind =
   /** The plan step being worked on does not mention the goal either. */
   | 'step_off_goal'
   /** The step budget is spent. Continuing is drift by definition. */
-  | 'budget_overrun';
+  | 'budget_overrun'
+  /**
+   * 改过文件，但此后没跑过任何构建/测试。
+   *
+   * 2026-11-22 的真实教训：我用**更早版本**的绿灯宣布完成，真正的错行由子代理一遍指出。
+   * "改完"和"验证过"是两件事，这条把它钉成机制，而不是靠记性。
+   */
+  | 'edit_unverified';
 
 export interface DriftSignal {
   kind: DriftSignalKind;
@@ -1013,6 +1020,40 @@ export function detectDrift(input: DriftInput): DriftReport {
     });
   }
 
+  // ── 改完有没有重跑 ──
+  /*
+   * 只认**顺序**：最后一次写文件之后有没有验证命令。改之前跑过的不算 —— 那验证的是旧代码。
+   * 误报控制：只要求"出现过任意一种验证命令"，不要求它绿（绿不绿是命令自己的输出，不是这里的判断）。
+   */
+  const wrote = (a: DriftAction) => /(^|[^a-z])(fs_write|apply_patch|write_file|edit_file|str_replace|create_file)/i.test(a.tool)
+    || /write|patch|edit/i.test(a.tool);
+  const verified = (a: DriftAction) => {
+    if (!/shell/i.test(a.tool)) return false;
+    const text = `${a.summary ?? ''} ${a.args ?? ''}`;
+    /* 命令文本在 JSON 里（前面是引号），所以用 \b 而不是 `(^|\s)` —— 后者会漏掉 "{\"command\":\"pnpm …" 这种形状。 */
+    return /\b(pnpm|npm|yarn|node|npx)\b[^\n]*(build|test|tsc|check:|vitest|--test|jest|eslint|lint)/i.test(text)
+      || /\btsc\b|vitest|jest|--test\b|check:[a-z]/i.test(text);
+  };
+  const seq = normalizeActions(Array.isArray(input.actions) ? input.actions : []);
+  const lastWrite = seq.map((a, i) => (wrote(a) ? i : -1)).filter((i) => i >= 0).pop();
+  if (lastWrite !== undefined && lastWrite >= 0) {
+    const after = seq.slice(lastWrite + 1);
+    if (after.length > 0 && after.some((a) => verified(a))) {
+      /* 改完又跑了：什么都不记。 */
+    } else if (after.length > 0) {
+      signals.push({
+        kind: 'edit_unverified',
+        major: true,
+        weight: 0.8,
+        detail: '改过文件之后没有跑过任何构建/测试（改之前跑的不算：那验证的是旧代码）',
+      });
+    }
+    /*
+     * after.length === 0：刚改完、还没轮到验证，**不记**。这一轮可能还没结束；
+     * 记了会把"正在改"误判成"改完没验"。
+     */
+  }
+
   // ── budget ──
   if (input.stepBudget !== undefined && input.stepsUsed !== undefined && input.stepsUsed > input.stepBudget) {
     signals.push({
@@ -1033,6 +1074,9 @@ export function detectDrift(input: DriftInput): DriftReport {
 function driftAdvice(level: DriftLevel, signals: DriftSignal[]): string | null {
   if (level === 'none') return null;
   const parts: string[] = [];
+  if (signals.some((s) => s.kind === 'edit_unverified')) {
+    parts.push('改完必须重跑：这一次请真的跑一遍构建或测试，并读它的输出；不要拿更早那次绿灯当证据。');
+  }
   if (signals.some((s) => s.kind === 'constraint_violated')) {
     parts.push('你在触碰明确排除的对象：停下来，换成不越界的做法；如果确实必须越界，先问用户，不要自己决定。');
   }

@@ -481,16 +481,18 @@ console.log('\n10. 真压一次：跑的是用户实际会跑的那份 dist（�
       `请求 ${afterReq.length} 条`);
     check('这一轮也答上了', /stub ok/.test(String(afterManual.content)), JSON.stringify(afterManual).slice(0, 120));
 
-    // ── 10.3 自动（阈值）：开着开关就自己压 ──
+    // ── 10.3 开关开着也**不**按本地估算先压（2026-11-22 用户要求删掉本地判断） ──
     await send('PUT', '/api/settings', { autoCompact: true, contextWindow: 40000 });
     const sidAuto = await newSession('ctx-auto');
     await send('PUT', '/api/chat/history', { session_id: sidAuto, messages: bulk(12) });
     stub.requests.length = 0;
-    const autoReply = await chat(sidAuto, '开着开关的这一轮');
+    const autoReply = await chat(sidAuto, '开着开关、历史远超窗口的这一轮');
     const autoReq = stub.requests.at(-1) ?? [];
-    check('开着开关时，发出去的请求已经带上了摘要', autoReq.some((m) => m.content.startsWith('[压缩记录]')),
+    check('历史远超窗口、开关开着，也**不**按估算提前压', !autoReq.some((m) => m.content.startsWith('[压缩记录]')),
       `请求 ${autoReq.length} 条`);
-    check('阈值那一份摘要标着 reason=threshold', compactionRecords().some((r) => r.reason === 'threshold'),
+    check('原文整段照发（最早那个块还在请求里）', autoReq.some((m) => m.content.startsWith('block 0 ')),
+      `请求 ${autoReq.length} 条`);
+    check('没有任何本地的 threshold 压缩记录', !compactionRecords().some((r) => r.reason === 'threshold'),
       JSON.stringify(compactionRecords().map((r) => r.reason)));
     check('这一轮答上了', /stub ok/.test(String(autoReply.content)), JSON.stringify(autoReply).slice(0, 120));
 
@@ -625,6 +627,12 @@ console.log('\n12. 自校准与取回锚点');
       big.push({ role: 'assistant', content: `ack ${i}` });
     }
     await send('PUT', '/api/chat/history', { session_id: sid2, messages: big });
+    /*
+     * 本地不再按估算先压（2026-11-22），所以这里显式压一次来造出压缩事件 —— 下面这几个读数
+     * （经济学 / 取回率 / 锚点 / 预算）说的是"压过之后能对什么账"，与谁触发的压缩无关。
+     */
+    const forced = await (await send('POST', '/api/context/compact', { session_id: sid2 })).json();
+    check('手动压一次造出压缩事件（四条读数的前提）', forced.ok === true, JSON.stringify(forced).slice(0, 200));
     for (const q of ['一', '二', '三']) {
       const r = await send('POST', '/api/chat', { session_id: sid2, message: q, stream: false });
       check(`第 ${q} 轮答上了（否则账算不出来）`, r.ok, String(r.status));
