@@ -1755,6 +1755,59 @@ export class GroupKBEngine {
     descend(ROOT, [], 0);
     return { groups: [...new Set(leaves)], visited, paths };
   }
+  /** 已有向量 / 待补向量 / 总记忆数 —— 给 kb_backfill 的 dryRun 与报告用。 */
+  vectorStats(): { withVector: number; missing: number; total: number } {
+    const have = new Set(this.store.listVectors().map((v) => v.id));
+    let total = 0;
+    for (const g of this.store.getAllGroups()) total += this.store.getMemoriesByGroup(g.id).length;
+    const withVector = have.size;
+    return { withVector, missing: Math.max(0, total - withVector), total };
+  }
+  /**
+   * 给已有记忆补算向量（幂等、可中断、返回真实计数）。
+   *
+   * 只走 engine/store 的公开接口，不碰 sqlite 文件本身 —— 分裂/压缩/边维护这些不变量
+   * 都由 store 保证，绕过去等于在库里制造孤儿。
+   *
+   * embed 由调用方注入（本地词元向量或远程 embedding 都行），这样引擎不必知道网络。
+   */
+  async backfillVectors(opts: {
+    embed: (texts: string[]) => Promise<Float32Array[]> | Float32Array[];
+    model: string;
+    limit?: number;
+    batch?: number;
+    onProgress?: (done: number, total: number) => void;
+  }): Promise<{ total: number; skipped: number; written: number; failed: number; ms: number }> {
+    const started = Date.now();
+    const have = new Set(this.store.listVectors().map((v) => v.id));
+    const all: Array<{ id: string; text: string }> = [];
+    for (const g of this.store.getAllGroups()) {
+      for (const m of this.store.getMemoriesByGroup(g.id)) {
+        if (have.has(m.id)) continue;
+        all.push({ id: m.id, text: (m.title || "") + "\n" + (m.content || "") });
+      }
+    }
+    const skipped = this.store.listVectors().length;
+    const total = all.length;
+    const target = opts.limit && opts.limit > 0 ? all.slice(0, opts.limit) : all;
+    const batch = Math.max(1, opts.batch ?? 200);
+    let written = 0;
+    let failed = 0;
+    for (let i = 0; i < target.length; i += batch) {
+      const slice = target.slice(i, i + batch);
+      try {
+        const vecs = await opts.embed(slice.map((x) => x.text));
+        if (vecs.length !== slice.length) throw new Error("向量数量不符");
+        written += this.store.putVectorsBulk(
+          slice.map((x, k) => ({ id: x.id, vec: vecs[k], model: opts.model })),
+        );
+      } catch {
+        failed += slice.length;
+      }
+      opts.onProgress?.(Math.min(i + batch, target.length), target.length);
+    }
+    return { total, skipped, written, failed, ms: Date.now() - started };
+  }
   /**
    * 纯向量排序（不融合）：给"这个通道自己能不能召回"用。
    * 融合后的顺序会掩盖向量通道的贡献 —— 评测时必须能单独看它。

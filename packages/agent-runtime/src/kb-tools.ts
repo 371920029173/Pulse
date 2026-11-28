@@ -1,7 +1,7 @@
 import type { ToolDefinition, EdgeKind, KBQueryResult, MemoryNode } from '@she/shared';
 import { proposeRecallWhen } from './kb-recall-propose.js';
 import type { GroupKBEngine, KBMemoryPatch, KBReviseResult, KBRetirement, KBQueryResultWithFallback } from '@she/kb';
-import { KB_RETIRED_KEY, KB_VERSION_KEY, embeddingConfigFromEnv, embedTexts } from '@she/kb';
+import { KB_RETIRED_KEY, KB_VERSION_KEY, embeddingConfigFromEnv, embedTexts, localEmbed } from '@she/kb';
 
 
 /*
@@ -189,6 +189,40 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
     toolMap.set(def.name, { def, fn });
   }
 
+  reg(
+    {
+      name: 'kb_backfill',
+      description: 'Backfill vectors for existing memories (idempotent, resumable). Only writes memories that have no vector yet, in batches, and reports real counts. Does nothing when embeddings are off.'
+        + ' Use it after turning on SHE_KB_EMBEDDINGS, or to finish an interrupted run.',
+      parameters: {
+        type: 'object',
+        properties: {
+          limit: { type: 'number', description: 'Stop after this many memories (for a quick trial).' },
+          dryRun: { type: 'boolean', description: 'Only report how many are missing; write nothing.' },
+        },
+      },
+    },
+    async (args) => {
+      const cfg = embeddingConfigFromEnv();
+      if (!cfg.enabled) {
+        return '向量通道没开（SHE_KB_EMBEDDINGS），没有可补的向量。打开后（local 或 on）再调一次。';
+      }
+      if (args.dryRun === true) {
+        const st = engine.vectorStats();
+        return '待补 ' + st.missing + ' 条（已有向量 ' + st.withVector + ' / 共 ' + st.total + ' 条）。';
+      }
+      const report = await engine.backfillVectors({
+        embed: async (texts) => {
+          if (cfg.local) return texts.map((t) => localEmbed(t));
+          return embedTexts(texts, cfg);
+        },
+        model: cfg.model,
+        ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+      });
+      return ['补算完成：新写入 ' + report.written + ' 条，已有 ' + report.skipped + ' 条，待补 ' + report.total + ' 条，失败 ' + report.failed + ' 条，用时 ' + report.ms + ' ms。',
+        report.failed > 0 ? '有失败批次：重复调用即可续上（只补缺的）。' : '全部补齐。'].join('\n');
+    },
+  );
   reg(
     {
       name: 'kb_query',
