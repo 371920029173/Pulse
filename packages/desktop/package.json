@@ -50,7 +50,13 @@
     "win": {
       "target": [
         {
-          "target": "dir",
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
           "arch": [
             "x64"
           ]
@@ -68,7 +74,9 @@
       "shortcutName": "Pulse",
       "installerIcon": "assets/icon.ico",
       "uninstallerIcon": "assets/icon.ico",
-      "installerHeaderIcon": "assets/icon.ico"
+      "installerHeaderIcon": "assets/icon.ico",
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false
     },
     "portable": {
       "artifactName": "Pulse-Portable-${version}.${ext}"
