@@ -24,3 +24,4 @@ export type { Concept, ConceptHit, WeightedTerm } from './retrieval-lexicon.js';
 export { mergeKnowledgeBases } from './merge.js';
 export type { MergeKbResult } from './merge.js';
 export { localEmbed, LOCAL_EMBED_DIM } from './embedding.js';
+export { tokenize } from './tokenize.js';

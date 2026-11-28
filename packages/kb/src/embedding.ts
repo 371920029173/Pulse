@@ -9,6 +9,7 @@
  *      既少一个依赖，也让测试能完全离线（桩 fetch）。
  */
 import { embeddingsEnabled, encodeVector } from './vectors.js';
+import { tokenize } from './tokenize.js';
 
 export interface EmbeddingConfig {
   enabled: boolean;
@@ -199,18 +200,18 @@ export function localEmbed(text: string, dim = LOCAL_EMBED_DIM): Float32Array {
   /* 归一化空白：换行/多空格不该改变向量。 */
   const t = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (!t) return v;
-  const counts = new Map<string, number>();
-  for (const n of [2, 3]) {
-    for (let i = 0; i + n <= t.length; i++) {
-      const gram = t.slice(i, i + n);
-      counts.set(gram, (counts.get(gram) ?? 0) + 1);
-    }
+  /* 词元化（见 tokenize.ts）：整词 / 中文 bigram 权重 1，中文单字 0.5。 */
+  const counts = new Map<string, { c: number; w: number }>();
+  for (const { token, weight } of tokenize(t)) {
+    const cur = counts.get(token);
+    if (cur) cur.c += 1;
+    else counts.set(token, { c: 1, w: weight });
   }
-  for (const [gram, c] of counts) {
-    const h = fnv1a(gram);
+  for (const [token, { c, w }] of counts) {
+    const h = fnv1a(token);
     const idx = h % dim;
     const sign = (h >>> 31) === 1 ? -1 : 1;
-    v[idx] += sign * (1 + Math.log(c));
+    v[idx] += sign * w * (1 + Math.log(c));
   }
   let norm = 0;
   for (let i = 0; i < dim; i++) norm += v[i] * v[i];
