@@ -15,6 +15,8 @@ export interface EmbeddingConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  /** true = 用本地字符 n-gram 哈希向量（不需要 key、不发网络请求）。 */
+  local?: boolean;
 }
 
 /** 从环境读配置。返回的 enabled 已经按 off/auto/on 语义算好（auto 要求有 key）。 */
@@ -22,11 +24,22 @@ export function embeddingConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Em
   const apiKey = String(env.SHE_KB_EMBED_API_KEY ?? env.OPENAI_API_KEY ?? '').trim();
   const baseUrl = String(env.SHE_KB_EMBED_BASE_URL ?? env.OPENAI_BASE_URL ?? 'https://api.deepseek.com').trim().replace(/\/+$/, '');
   const model = String(env.SHE_KB_EMBED_MODEL ?? 'text-embedding-3-small').trim();
+  /*
+   * `local` = 本地字符 n-gram 哈希向量（见 localEmbed）。它**不需要 key**，所以 auto 在这里也成立。
+   * 这是纯 DeepSeek 环境唯一能真正跑起来的形式（DeepSeek 没有 /embeddings）。
+   */
+  const mode = String(env.SHE_KB_EMBEDDINGS ?? '').trim().toLowerCase();
+  /*
+   * 只有显式 `local` 才用本地向量。**auto 不自动降级**：用户写 auto 的意思是"有 key 就开"，
+   * 不是"没 key 就换一个弱引擎偷偷跑" —— 静默换引擎比功能缺失更难排查。
+   */
+  const local = mode === 'local';
   return {
-    enabled: embeddingsEnabled(env.SHE_KB_EMBEDDINGS, apiKey.length > 0),
+    enabled: local || embeddingsEnabled(env.SHE_KB_EMBEDDINGS, apiKey.length > 0),
     baseUrl,
     apiKey,
-    model,
+    model: local ? 'local-char-ngram-256' : model,
+    local,
   };
 }
 
@@ -38,6 +51,7 @@ export async function embedTexts(
 ): Promise<Float32Array[]> {
   if (!cfg.enabled) return [];
   if (texts.length === 0) return [];
+  if (cfg.local) return texts.map((t) => localEmbed(t));
   const res = await fetchImpl(`${cfg.baseUrl}/embeddings`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json' },
@@ -157,4 +171,50 @@ export class EmbeddingWriter {
 /** 便于测试与调试：把向量编码成可比较的字节长度。 */
 export function vectorBytes(vec: Float32Array): number {
   return encodeVector(Array.from(vec)).length;
+}
+
+/* ── 本地字符 n-gram 哈希向量 ───────────────────────────────────────── */
+
+/** 维度：256 足够区分短记忆条目，又小到能全量扫（1 万条 = 10MB float32）。 */
+export const LOCAL_EMBED_DIM = 256;
+
+/** FNV-1a 32 位：跨进程稳定，不能用 Math.random / 对象哈希。 */
+function fnv1a(str: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/**
+ * 字符 n-gram 哈希向量（2-gram + 3-gram，signed hashing，sublinear tf，L2 归一化）。
+ *
+ * 为什么带符号：不同 n-gram 撞到同一维时，符号随机化让它们**相互抵消**而不是累加——
+ * 不加符号时高频短串会把某一维刷爆，余弦就退化成"谁更长谁更像"。
+ */
+export function localEmbed(text: string, dim = LOCAL_EMBED_DIM): Float32Array {
+  const v = new Float32Array(dim);
+  /* 归一化空白：换行/多空格不该改变向量。 */
+  const t = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!t) return v;
+  const counts = new Map<string, number>();
+  for (const n of [2, 3]) {
+    for (let i = 0; i + n <= t.length; i++) {
+      const gram = t.slice(i, i + n);
+      counts.set(gram, (counts.get(gram) ?? 0) + 1);
+    }
+  }
+  for (const [gram, c] of counts) {
+    const h = fnv1a(gram);
+    const idx = h % dim;
+    const sign = (h >>> 31) === 1 ? -1 : 1;
+    v[idx] += sign * (1 + Math.log(c));
+  }
+  let norm = 0;
+  for (let i = 0; i < dim; i++) norm += v[i] * v[i];
+  norm = Math.sqrt(norm);
+  if (norm > 0) for (let i = 0; i < dim; i++) v[i] /= norm;
+  return v;
 }

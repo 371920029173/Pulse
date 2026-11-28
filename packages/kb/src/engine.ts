@@ -1588,7 +1588,16 @@ export class GroupKBEngine {
 
     /* 名次表：结构通道已有顺序 + 向量通道顺序。RRF 只看名次，天然抹平两条通道的分数量纲差异。 */
     const structural = result.nodes.map((n) => n.id);
-    const vectorIds = scored.slice(0, topK).map((s) => s.id);
+    /*
+     * 地板用**相对值**，不是绝对值。
+     *
+     * 演示实测（2026-11-28，本地字符 n-gram，7 条库）：真正相关条目只有 0.05–0.10，无关的在 0 附近。
+     * 我先按 0.15 写死，结果整条向量通道被静默关掉 —— 那比"标注太松"更坏：看着在工作，其实一次没生效。
+     * 而绝对阈值跨模型不成立（不同 embedding 分布差一个数量级），所以取"本批最高分的一半"，下限 0.02。
+     */
+    const best = scored[0]?.sim ?? 0;
+    const simFloor = Math.max(0.02, best * 0.5);
+    const vectorIds = scored.filter((x) => x.sim >= simFloor).slice(0, topK).map((x) => x.id);
     /*
      * 向量通道只给 0.5 的权重：它补的是"换个说法也能找到"，不该压过结构共振。
      * 这个数不是拍的 —— 上一轮探针实测：只加向量会让"结构强相关但用词不同"的条目掉出前 5。
@@ -1618,6 +1627,23 @@ export class GroupKBEngine {
       }
     }
     return { ...result, nodes, traces };
+  }
+
+  /**
+   * 纯向量排序（不融合）：给"这个通道自己能不能召回"用。
+   * 融合后的顺序会掩盖向量通道的贡献 —— 评测时必须能单独看它。
+   */
+  vectorNeighbours(queryVector: Float32Array | number[], topK = 10): Array<{ id: string; sim: number }> {
+    const q = queryVector instanceof Float32Array ? queryVector : Float32Array.from(queryVector);
+    if (!q.length) return [];
+    const out: Array<{ id: string; sim: number }> = [];
+    for (const v of this.store.listVectors()) {
+      if (!sameDimension(v.vec, q)) continue;
+      const sim = cosine(v.vec, q);
+      if (Number.isFinite(sim)) out.push({ id: v.id, sim });
+    }
+    out.sort((a, b) => b.sim - a.sim);
+    return out.slice(0, topK);
   }
 
   query(

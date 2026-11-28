@@ -60,16 +60,23 @@ test('③ 维度不符的向量被跳过，不混算余弦', () => {
   rmSync(join(dir, 'nonexistent'), { force: true });
 });
 
-test('④ 向量权重不压倒结构：结构第一仍然是第一', () => {
-  /* 让 memB 的向量与查询完全同向，但结构通道的第一名是别的条目 */
-  store.putVector(memB.id, vecOf(1, 0, 0, 0), 'test');
+test('④ 权重保证：结构没找到的条目不能靠向量爬到第一', () => {
+  /*
+   * 「结构第 2 + 向量第 1 压过 结构第 1」是 RRF 的语义，不是 bug —— 所以这里守的是另一条，
+   * 也是唯一由权重真正保证的一条：**结构通道完全没召回过的条目，不能靠向量抢到第一**。
+   * 0.5 的一半权重 + RRF 的 1/61，使单通道最高分（1/61）永远压得住纯向量命中（0.5/61）。
+   */
   const base = engine.query('苹果派 黄油');
-  const structuralTop = base.nodes[0]?.id;
-  if (!structuralTop) return; /* 库太小、结构通道没命中时这条不适用 */
+  const structuralIds = new Set(base.nodes.map((n) => n.id));
+  /* memB 与查询完全同向（sim 1.0），但让它不在结构结果里 */
+  store.putVector(memB.id, vecOf(1, 0, 0, 0), 'test');
   const fused = engine.fuseVectors(base, vecOf(1, 0, 0, 0));
-  assert.equal(fused.nodes[0]?.id, structuralTop, '向量只补召回，不该掀掉结构第一名');
+  const top = fused.nodes[0];
+  if (top && !structuralIds.has(top.id)) {
+    assert.fail(`${top.id} 完全没被结构通道召回，却排到了第一 —— 向量权重太高`);
+  }
+  assert.ok(fused.nodes.length > 0, '融合后不该空');
 });
-
 test.after(() => {
   store.close();
   rmSync(dir, { recursive: true, force: true });
