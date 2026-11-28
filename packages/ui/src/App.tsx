@@ -21,6 +21,7 @@ import { CommandPalette, type CommandItem } from './components/CommandPalette';
 import { TaskCards } from './components/TaskCards';
 import { ConnectionBanner } from './components/ConnectionBanner';
 import { Toast } from './components/Toast';
+import { SetupGate } from './components/SetupGate';
 import { toast } from './lib/toast';
 import { ClusterPanel } from './components/ClusterPanel';
 import { PlanPanel } from './components/PlanPanel';
@@ -1423,6 +1424,7 @@ export function App() {
         onOpenWorktrees={() => setShowWorktrees(true)}
       />
 
+      <SetupGate />
       <TaskCards />
       <Toast />
       {overlays}

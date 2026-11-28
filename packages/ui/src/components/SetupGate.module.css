@@ -1,0 +1,58 @@
+/* 首次启动引导（2026-11-28）：全屏遮罩 + 一张卡。目标只有"填完就走"。 */
+.gate {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--bg) 84%, transparent);
+  z-index: 60;
+}
+
+.card {
+  width: min(460px, 92vw);
+  padding: 20px 22px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+}
+
+.title { margin: 0 0 6px; font-size: 16px; }
+.hint { margin: 0 0 14px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.field { display: block; margin-bottom: 10px; font-size: 12px; color: var(--muted); }
+.input {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 13px;
+}
+.input:focus { outline: 2px solid var(--border); outline-offset: 1px; }
+.msg { margin: 6px 0 0; font-size: 12px; color: var(--fg); }
+.actions { display: flex; gap: 8px; margin-top: 14px; }
+.button {
+  padding: 7px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  cursor: pointer;
+  font-size: 13px;
+}
+.button:hover { background: var(--surface); }
+.primary {
+  padding: 7px 14px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: #fff;
+  cursor: pointer;
+  font-size: 13px;
+}
+.primary:hover { filter: brightness(1.08); }
+.foot { margin: 12px 0 0; font-size: 11px; color: var(--muted); }
