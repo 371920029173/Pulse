@@ -48,7 +48,15 @@ const sniff = (s: string, n: number) => String(s ?? '').replace(/\s+/g, ' ').tri
  * 查询抛错也返回空串 —— 召回失败绝不许弄坏一轮对话。
  */
 export function renderAutoRecall(source: RecallSource, text: string, maxChars = AUTO_RECALL_MAX_CHARS): string {
-  if (!shouldAutoRecall(text)) return '';
+  /*
+   * 目录卡：**不受 shouldAutoRecall 管**，因为它不是"这一轮像不像问题"，而是"库长什么样"。
+   * 它拼在末尾（不是前缀），所以不影响前缀缓存。
+   */
+  const card = (() => {
+    try { return (source as { directoryCard?: () => string }).directoryCard?.() ?? ''; } catch { return ''; }
+  })();
+  const withCard = (body: string) => (card ? `${body}\n\n${card}` : body);
+  if (!shouldAutoRecall(text)) return card ? `【知识库目录】\n${card}` : '';
   let r: ReturnType<RecallSource['query']>;
   try {
     r = source.query(text);
@@ -67,11 +75,11 @@ export function renderAutoRecall(source: RecallSource, text: string, maxChars = 
     const group = (t?.groupPath ?? [])[0] ?? '';
     lines.push(`- ${group ? `[${group}] ` : ''}${sniff(n.title, 90)}（score ${score.toFixed(2)}）：${sniff(n.content, SNIPPET_CHARS)} [Node: ${n.id}]`);
   }
-  if (!lines.length) return '';
+  if (!lines.length) return card ? `【知识库目录】\n${card}` : '';
   const head = '【自动召回】知识库里可能相关的既有条目（结构共振排序，未必对——与你无关就当没看见）：';
   const tail = '（这是本轮的临时提示，不进历史，也不等于你已经查过库；不够就 kb_query 换词再查。）';
   let body = lines.join('\n');
   const room = maxChars - head.length - tail.length - 2;
   if (body.length > room) body = body.slice(0, Math.max(0, room));
-  return `${head}\n${body}\n${tail}`;
+  return withCard(`${head}\n${body}\n${tail}`);
 }

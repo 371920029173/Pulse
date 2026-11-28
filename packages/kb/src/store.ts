@@ -427,6 +427,20 @@ export class KBStore {
       CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
       CREATE INDEX IF NOT EXISTS idx_groups_parent ON groups(parent_group_id);
       CREATE INDEX IF NOT EXISTS idx_memories_dormant ON memories(is_dormant);
+  /*
+   * 轻量向量第三通道的存储（2026-11-28）。
+   *
+   * 不引 sqlite-vec：那扩展没有预编译二进制时会让**整个 KB 起不来**，而这个通道默认是关的。
+   * 向量就是 Float32 的字节（dim 记下来，换 embedding 模型后维度不同的旧向量不参与比较）。
+   * 这张表为空时（默认情况）对现有查询零影响。
+   */
+  CREATE TABLE IF NOT EXISTS vec_memories (
+    memory_id TEXT PRIMARY KEY,
+    dim INTEGER NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    vec BLOB NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
     `);
   }
 
@@ -698,7 +712,13 @@ export class KBStore {
     this.db.prepare(`
       UPDATE memories SET
         kind = ?, title = ?, content = ?, metadata = ?, group_ids = ?,
-        access_count = ?, last_accessed_at = ?, updated_at = ?, is_dormant = ?
+        access_count = ?, last_accessed_at = ?, updated_at = ?, is_dormant = ?,
+        /*
+         * created_at 必须在这里：签名收 Partial<MemoryNode>（含 createdAt），merged 也合了它，
+         * 但列清单里漏了这一列 —— 传了等于没传、还不报错。memoriesCreatedSince() 是子代理成果
+         * 收割的边界判据（server 侧在用），任何想回填创建时间的调用方都会静默失效。
+         */
+        created_at = ?
       WHERE id = ?
     `).run(
       merged.kind,
@@ -710,6 +730,8 @@ export class KBStore {
       merged.lastAccessedAt,
       merged.updatedAt,
       merged.isDormant ? 1 : 0,
+      /* 与 UPDATE 里的 created_at = ? 对应。缺了这一行就是 "Too few parameter values"。 */
+      merged.createdAt,
       id,
     );
     this.lexical = null;
@@ -737,7 +759,60 @@ export class KBStore {
    * edges pointed at four memories that were gone, and the group they were filed under still named
    * all four. Deleting one node has to mean one node.
    */
+  /**
+   * 写入/覆盖一条向量。失败由调用方吞掉（embedding 是**可选**能力，不能阻塞写库）。
+   */
+  putVector(memoryId: string, vec: Float32Array, model = ''): void {
+    this.db.prepare(
+      `INSERT INTO vec_memories (memory_id, dim, model, vec, updated_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(memory_id) DO UPDATE SET dim = excluded.dim, model = excluded.model,
+         vec = excluded.vec, updated_at = excluded.updated_at`,
+    ).run(memoryId, vec.length, model, Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength), Date.now());
+  }
+
+  getVector(memoryId: string): { vec: Float32Array; dim: number; model: string } | null {
+    const row = this.db.prepare('SELECT dim, model, vec FROM vec_memories WHERE memory_id = ?')
+      .get(memoryId) as { dim: number; model: string; vec: Buffer } | undefined;
+    if (!row) return null;
+    const vec = new Float32Array(row.dim);
+    for (let i = 0; i < row.dim; i++) vec[i] = row.vec.readFloatLE(i * 4);
+    return { vec, dim: row.dim, model: row.model };
+  }
+
+  /** 扫描用：只取“有向量的记忆”，并带上它的 id。 */
+  listVectors(limit = 200_000): Array<{ id: string; dim: number; model: string; vec: Float32Array }> {
+    const rows = this.db.prepare(
+      'SELECT memory_id, dim, model, vec FROM vec_memories ORDER BY updated_at DESC LIMIT ?',
+    ).all(limit) as Array<{ memory_id: string; dim: number; model: string; vec: Buffer }>;
+    return rows.map((r) => {
+      const vec = new Float32Array(r.dim);
+      for (let i = 0; i < r.dim; i++) vec[i] = r.vec.readFloatLE(i * 4);
+      return { id: r.memory_id, dim: r.dim, model: r.model, vec };
+    });
+  }
+
+  /**
+   * 标了 embedding_pending 的节点（写入时算失败的那些）。
+   *
+   * 用 JSON1 在 SQL 里筛，而不是把全部记忆读进内存再过滤 —— 后者在 2.5 万节点的库上每次补算
+   * 都要反序列化整个库。
+   */
+  listPendingEmbeddings(limit = 16): Array<{ id: string; title: string; content: string }> {
+    const rows = this.db.prepare(
+      `SELECT id, title, content FROM memories
+        WHERE json_extract(metadata, '$.embedding_pending') = 1
+        ORDER BY updated_at DESC LIMIT ?`,
+    ).all(limit) as Array<{ id: string; title: string; content: string }>;
+    return rows;
+  }
+
+  deleteVector(memoryId: string): void {
+    this.db.prepare('DELETE FROM vec_memories WHERE memory_id = ?').run(memoryId);
+  }
+
   deleteMemory(id: string): void {
+    /* 硬删一条记忆，向量也必须走 —— 否则扫描会一直带着一条已经不存在的节点的向量。 */
+    this.deleteVector(id);
     const doomedEdges = this.db.prepare(
       'SELECT id FROM edges WHERE source_id = ? OR target_id = ?',
     ).all(id, id) as { id: string }[];

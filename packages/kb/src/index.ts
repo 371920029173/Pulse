@@ -1,5 +1,9 @@
 export { KBStore } from './store.js';
 export { reviewOf, KB_REVIEW_KEY } from './engine.js';
+export { EmbeddingWriter, embeddingConfigFromEnv, embedTexts, EMBED_BATCH } from './embedding.js';
+export type { EmbeddingConfig } from './embedding.js';
+export { cosine, decodeVector, encodeVector, embeddingsEnabled, rrfFuse, sameDimension } from './vectors.js';
+export type { FusedHit } from './vectors.js';
 export type { ReviewState, KBReview } from './engine.js';
 export { activationReport } from './activation.js';
 export type { ActivationRow, ActivationReport } from './activation.js';

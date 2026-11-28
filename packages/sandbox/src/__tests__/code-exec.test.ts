@@ -32,7 +32,7 @@
  *
  *   node --import tsx --test src/__tests__/code-exec.test.ts
  */
-import { describe, it, before, after } from 'node:test';
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -41,6 +41,38 @@ import {
   SandboxShell, detectInlineCodeExecution, codeExecutionDisclosure, workspaceEscapeReason,
 } from '../shell.js';
 import { createTools } from '../tools.js';
+
+/*
+ * 环境隔离（2026-11-28）。
+ *
+ * 这些用例测的是**策略本身**：未勾选时是否要确认、越界是否被拒。它们必须与宿主的开关无关 ——
+ * 否则开发机上只要 .env 里放开了 SHE_ALLOW_ALL_COMMANDS，策略分支就整体短路，14 条用例一起红，
+ * 而看上去像"产品坏了"（实测就是这样：清空这些变量后同一条用例立刻转绿）。
+ *
+ * 与仓库里 scripts/lib/hermetic.mjs 同一个思路：先把环境钉住，再谈行为。
+ */
+const PINNED_ENV_KEYS = [
+  'SHE_ALLOW_ALL_COMMANDS', 'SHE_UNATTENDED',
+  'SHE_SANDBOX',
+  'SHE_SANDBOX_ISOLATION',
+  'SHE_AUTO_CONFIRM',
+  'SHE_KB_PATH',
+];
+const savedEnv = new Map<string, string | undefined>();
+beforeEach(() => {
+  savedEnv.clear();
+  for (const k of PINNED_ENV_KEYS) {
+    savedEnv.set(k, process.env[k]);
+    delete process.env[k];
+  }
+});
+afterEach(() => {
+  for (const [k, v] of savedEnv) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+});
+
 
 let tempDir: string;
 let shell: SandboxShell;

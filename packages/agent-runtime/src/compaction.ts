@@ -403,9 +403,25 @@ export const OVERFLOW_KEEP_SHARE = 0.03;
  * 最后这一版的意思：10k 太狠（早期上下文几乎全丢），窗口一半太浪费（模型端明明刚拒绝过，
  * 说明慢的是这一侧的容量，不是尾巴的价值）。
  */
+/** 保留量不得低于此值：再小摘要本身就把窗口填满了。 */
+export const OVERFLOW_KEEP_MIN = 2_000;
+
+/**
+ * 保留量还必须**随窗口收缩**：30k 地板只对够大的窗口成立。
+ *
+ * 2026-11-27 的回归：40k 窗口下 keep=30k，30k 尾巴 + 摘要 + 系统提示词 + 工具表 > 40k，
+ * 压完 40,073，救援必然失败（check:offline 那条红就是这么来的）。
+ * 口径演变：40% 比例 → 50% 比例 → 绝对 10k → 30k 起 → **30k 起且不超过窗口一半（2026-11-28）**。
+ */
+export const OVERFLOW_KEEP_CAP_SHARE = 0.5;
+
 export function overflowKeepTokens(windowTokens: number, attempt = 1): number {
-  const base = Math.max(OVERFLOW_KEEP_FLOOR, Math.round(Math.max(0, windowTokens) * OVERFLOW_KEEP_SHARE));
-  return attempt > 1 ? Math.max(Math.round(OVERFLOW_KEEP_FLOOR / 2), Math.round(base / 2)) : base;
+  const win = Math.max(0, windowTokens);
+  const base = Math.max(OVERFLOW_KEEP_FLOOR, Math.round(win * OVERFLOW_KEEP_SHARE));
+  /* 后一道约束才是硬的：小窗口下窗口的一半比地板更小。 */
+  const capped = Math.min(base, Math.round(win * OVERFLOW_KEEP_CAP_SHARE));
+  const keep = Math.max(OVERFLOW_KEEP_MIN, capped);
+  return attempt > 1 ? Math.max(OVERFLOW_KEEP_MIN, Math.round(keep / 2)) : keep;
 }
 
 /**

@@ -15,13 +15,25 @@
  * The tests also pin the OPPOSITE failure, because over-splitting is a bug too: splitting on `(`
  * and `)` broke the legitimate `node -e "console.log(1)"` into three segments and refused it.
  */
-import { describe, it, after } from 'node:test';
+import { describe, it, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { SandboxShell, splitShellCommands, hasUninspectableRedirection, hasCommandSubstitution } from '../shell.js';
 import { createTools } from '../tools.js';
+
+/* 环境隔离（2026-11-28）：用例测的是策略本身，必须与宿主开关无关。详见 boundary.test.ts 里的同段注释。 */
+const PINNED_ENV_KEYS_ = ['SHE_ALLOW_ALL_COMMANDS', 'SHE_UNATTENDED', 'SHE_SANDBOX', 'SHE_SANDBOX_ISOLATION', 'SHE_AUTO_CONFIRM', 'SHE_KB_PATH'];
+const savedEnv_ = new Map<string, string | undefined>();
+beforeEach(() => {
+  savedEnv_.clear();
+  for (const k of PINNED_ENV_KEYS_) { savedEnv_.set(k, process.env[k]); delete process.env[k]; }
+});
+afterEach(() => {
+  for (const [k, v] of savedEnv_) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+});
+
 
 /**
  * Every workspace this file creates, removed once the file finishes.

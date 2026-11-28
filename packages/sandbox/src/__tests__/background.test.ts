@@ -26,13 +26,25 @@
  *
  *   node --import tsx --test src/__tests__/background.test.ts
  */
-import { describe, it, before, after } from 'node:test';
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { SandboxShell, splitCompleteUtf8 } from '../shell.js';
 import { createTools } from '../tools.js';
+
+/* 环境隔离（2026-11-28）：用例测的是策略本身，必须与宿主开关无关。详见 boundary.test.ts 里的同段注释。 */
+const PINNED_ENV_KEYS_ = ['SHE_ALLOW_ALL_COMMANDS', 'SHE_UNATTENDED', 'SHE_SANDBOX', 'SHE_SANDBOX_ISOLATION', 'SHE_AUTO_CONFIRM', 'SHE_KB_PATH'];
+const savedEnv_ = new Map<string, string | undefined>();
+beforeEach(() => {
+  savedEnv_.clear();
+  for (const k of PINNED_ENV_KEYS_) { savedEnv_.set(k, process.env[k]); delete process.env[k]; }
+});
+afterEach(() => {
+  for (const [k, v] of savedEnv_) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+});
+
 
 let tempDir: string;
 let shell: SandboxShell;
@@ -175,7 +187,15 @@ describe('后台任务：启动 / 等待 / 增量读取', () => {
      * 两次全绿）。前置条件只需要证明"第一次读不是空的"，所以断言放宽到"拿到过至少一个 tick"，
      * 而**不变量一个字没动**：两次读里的 tick 不许重复。
      */
-    const first = await tools.execute('shell_wait', { id, wait_ms: 3000 });
+    /*
+     * 轮询而不是固定等待：问的是"第一次读能不能读到 tick"，不是"多久能读到"。
+     * 满负载下 node 冷启动可能超过 3 秒，固定等待会让前置条件假红（实测过：单跑绿、全量门禁红）。
+     */
+    let first = '';
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline && !/tick \d+/.test(first)) {
+      first += await tools.execute('shell_wait', { id, wait_ms: 500 });
+    }
     const second = await tools.execute('shell_wait', { id, wait_ms: 1500 });
     assert.match(first, /tick \d+/, `第一次读必须是空的才让下面那条变成空跑: ${first}`);
     const firstTicks = new Set((first.match(/tick \d+/g) ?? []));

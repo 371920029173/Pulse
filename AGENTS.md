@@ -152,6 +152,7 @@ visible symptom. See `docs/context-and-caching.md` for the measurements.
 | Config, types, model registry, env handling | `packages/shared/src` |
 | React UI | `packages/ui/src` |
 | Electron shell | `packages/desktop` |
+| MCP 文档服务 | `scripts/mcp-md-server.mjs`（把 docs/ 暴露成 MCP 资源） |
 | Evaluators | `evals/` |
 | Regression check scripts | `scripts/` |
 

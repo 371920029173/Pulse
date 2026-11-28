@@ -980,9 +980,14 @@ describe('盘上那份记录不会被悄悄换掉', () => {
  * （14,192,101 字节原文的 0.3%）。这两条现在都必须跟着窗口走。
  */
 describe('溢出兜底留多少：30k 起（用户 2026-11-22 定的数）', () => {
-  it('小窗口走 30k 地板', () => {
-    assert.equal(overflowKeepTokens(40_000), 30_000);
-    assert.equal(overflowKeepTokens(128_000), 30_000);
+  it('【关键】小窗口下保留量随窗口收缩，不是死守 30k', () => {
+    /*
+     * 2026-11-27 的回归：40k 窗口 keep=30k，30k + 摘要 + 系统提示词 + 工具表 > 40k，
+     * 压完 40,073，救援必然失败。硬约束是「不超过窗口一半」。
+     */
+    assert.equal(overflowKeepTokens(40_000), 20_000);
+    assert.equal(overflowKeepTokens(20_000), 10_000);
+    assert.ok(overflowKeepTokens(128_000) <= 128_000 / 2);
   });
 
   it('窗口很大时按 3% 长（1M → 30k，2M → 60k）', () => {
@@ -990,10 +995,11 @@ describe('溢出兜底留多少：30k 起（用户 2026-11-22 定的数）', () 
     assert.equal(overflowKeepTokens(2_000_000), 60_000);
   });
 
-  it('第二次减半但仍有 15k 地板，且一定更小', () => {
-    assert.equal(overflowKeepTokens(40_000, 2), 15_000);
+  it('第二次减半且一定更小，下限 2k（再小摘要就把窗口填满）', () => {
+    assert.equal(overflowKeepTokens(40_000, 2), 10_000);
     assert.equal(overflowKeepTokens(2_000_000, 2), 30_000);
     assert.ok(overflowKeepTokens(2_000_000, 2) < overflowKeepTokens(2_000_000, 1));
+    assert.ok(overflowKeepTokens(1_000, 2) >= 2_000, '下限 2k');
   });
 
   it('40k 窗口下 30k 地板仍小于窗口（否则一刀切不动）', () => {

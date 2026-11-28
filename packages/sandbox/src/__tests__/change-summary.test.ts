@@ -1,6 +1,18 @@
-import { describe, it } from 'node:test';
+import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { summarizeChange, MAX_DIFF_LINES } from '../change-summary.js';
+
+/* 环境隔离（2026-11-28）：用例测的是策略本身，必须与宿主开关无关。详见 boundary.test.ts 里的同段注释。 */
+const PINNED_ENV_KEYS_ = ['SHE_ALLOW_ALL_COMMANDS', 'SHE_UNATTENDED', 'SHE_SANDBOX', 'SHE_SANDBOX_ISOLATION', 'SHE_AUTO_CONFIRM', 'SHE_KB_PATH'];
+const savedEnv_ = new Map<string, string | undefined>();
+beforeEach(() => {
+  savedEnv_.clear();
+  for (const k of PINNED_ENV_KEYS_) { savedEnv_.set(k, process.env[k]); delete process.env[k]; }
+});
+afterEach(() => {
+  for (const [k, v] of savedEnv_) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+});
+
 
 describe('直写前后对比', () => {
   it('内容一字未改时明说没变，而不是回一句字节数', () => {

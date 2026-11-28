@@ -1,11 +1,23 @@
-import { describe, it, before, after } from 'node:test';
+import { describe, it, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile, writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { existsSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { SandboxShell, DESTRUCTIVE_PATTERNS, decodeConsoleOutput, workspaceEscapeReason } from '../shell.js';
 import { createTools, globToRegExp } from '../tools.js';
+
+/* 环境隔离（2026-11-28）：用例测的是策略本身，必须与宿主开关无关。详见 boundary.test.ts 里的同段注释。 */
+const PINNED_ENV_KEYS_ = ['SHE_ALLOW_ALL_COMMANDS', 'SHE_UNATTENDED', 'SHE_SANDBOX', 'SHE_SANDBOX_ISOLATION', 'SHE_AUTO_CONFIRM', 'SHE_KB_PATH'];
+const savedEnv_ = new Map<string, string | undefined>();
+beforeEach(() => {
+  savedEnv_.clear();
+  for (const k of PINNED_ENV_KEYS_) { savedEnv_.set(k, process.env[k]); delete process.env[k]; }
+});
+afterEach(() => {
+  for (const [k, v] of savedEnv_) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+});
+
 
 let tempDir: string;
 let shell: SandboxShell;
@@ -124,6 +136,8 @@ describe('SandboxShell', () => {
 
   it('should deny shell paths that leave the workspace', async () => {
     const outside = join(tempDir, '..', 'escape_test.txt');
+    /* 早先一次 env 放开的运行真的写出了这个文件；不先删掉，这条用例会永远红。 */
+    rmSync(outside, { force: true });
     const result = await shell.exec('echo test > ../escape_test.txt');
     assert.equal(result.denied, true);
     assert.match(result.stderr, /工作区外/);

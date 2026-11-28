@@ -938,7 +938,17 @@ export class GroupKBEngine {
         reason,
         ...(opts.replacedBy ? { replacedBy: opts.replacedBy } : {}),
       };
-      return this.store.updateMemory(id, { metadata: { ...mem.metadata, [KB_RETIRED_KEY]: retirement } });
+      const updated = this.store.updateMemory(id, { metadata: { ...mem.metadata, [KB_RETIRED_KEY]: retirement } });
+      /*
+       * 退役的节点不再参与检索，它的向量也就没有存在的理由：留着只会让向量通道每次扫描
+       * 多处理一批永远不会被选中的行。恢复（restoreMemory）之后需要时会重新算。
+       */
+      try {
+        this.store.deleteVector(id);
+      } catch {
+        /* 向量是可选能力：清理失败不该让退役本身失败。 */
+      }
+      return updated;
     });
   }
 
@@ -1526,6 +1536,27 @@ export class GroupKBEngine {
    *    names the same concepts; when the best hit is still weak, a broader fragment pass runs and its
    *    hits come back in `fallback`, never in `nodes`.
    */
+  /**
+   * 目录卡：库里有什么，用几百字符说清。
+   *
+   * 为什么值得每轮都发：模型"不知道库里有这回事"时，不会去 kb_query —— 它只会说"我不知道"。
+   * 这一句的成本是几百字符，换来的是"知道该去哪儿翻"。只放**形状**（组数、条数、最大的几组、
+   * 最近写入），不放内容 —— 内容由自动召回与 kb_query 负责。
+   */
+  directoryCard(maxChars = 600): string {
+    const groups = this.store.getAllGroups();
+    if (groups.length === 0) return '';
+    const total = groups.reduce((n, g) => n + g.memoryIds.length, 0);
+    const top = [...groups]
+      .sort((a, b) => (b.memoryIds.length - a.memoryIds.length) || ((b.updatedAt ?? 0) - (a.updatedAt ?? 0)))
+      .slice(0, 5);
+    const fmt = (ms?: number) => (ms ? new Date(ms).toISOString().slice(0, 10) : '?');
+    const lines = top.map((g) => `${this.buildGroupPath(g)}（${g.memoryIds.length} 条，最近 ${fmt(g.updatedAt)}）`);
+    let text = `知识库：${groups.length} 组 / ${total} 条。最大的几组：\n${lines.map((l) => `- ${l}`).join('\n')}`;
+    if (text.length > maxChars) text = `${text.slice(0, maxChars)}…`;
+    return text;
+  }
+
   query(
     queryText: string,
     options?: { budget?: number; includeRetired?: boolean; channels?: RetrievalChannel[] },

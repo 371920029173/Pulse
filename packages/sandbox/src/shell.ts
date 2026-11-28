@@ -1,6 +1,6 @@
 import { resolve, normalize, relative, sep, dirname, basename, join, isAbsolute } from 'node:path';
 import { platform } from 'node:os';
-import { realpathSync } from 'node:fs';
+import { realpathSync, existsSync, mkdirSync, appendFileSync } from 'node:fs';
 import { spawn, execFile } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import type {
@@ -42,7 +42,12 @@ export const DESTRUCTIVE_PATTERNS: RegExp[] = [
   /\bnet\s+stop\b/i,
   /\btaskkill\b/i,
   /:\(\)\s*\{.*\|.*&\s*\}\s*;?\s*:/,
-  />\s*\/dev\/null/,
+  /*
+   * 曾经拦 `> /dev/null`：那让一切 `cmd 2>/dev/null` 都要确认票据，无人值守的自动化轮会卡死在
+   * 确认上（与"自动化默认开"直接打架）。/dev/null 是丢弃输出，不是毁数据。
+   * 真正要拦的是**写块设备**：`dd if=x > /dev/sda` 这种会把盘写坏。
+   */
+  />\s*\/dev\/(sd[a-z]|hd[a-z]|nvme\d|disk\d)/i,
   /\bdd\s+if=/i,
 ];
 
@@ -93,7 +98,7 @@ const DESTRUCTIVE_CONSEQUENCES: Array<[RegExp, string]> = [
   [/\bnet\s+stop\b/i, '停止系统服务：依赖它的功能会立刻不可用'],
   [/\btaskkill\b/i, '强制结束进程：该进程未保存的工作会丢失'],
   [/:()\s*\{.*\|.*&\s*\}\s*;?\s*:/, 'fork 炸弹：会把机器资源耗尽，只能硬重启'],
-  [/>\s*\/dev\/null/, '把输出重定向到 /dev/null，可能覆盖或丢弃正在写的内容'],
+  [/>\s*\/dev\/(sd[a-z]|hd[a-z]|nvme\d|disk\d)/i, '直接写块设备：会破坏该磁盘上的分区与数据，通常不可恢复'],
   [/\bdd\s+if=/i, 'dd 直接写块设备：写错目标盘就是整盘数据丢失'],
 ];
 
@@ -1861,12 +1866,17 @@ export class SandboxShell {
      * explicitly named. Ordering it first also means the refusal message is the more
      * useful one ("this command is not permitted") rather than a pattern match.
      */
-    if (this.hasCommandAllowlist && !options?.allowDestructive) {
+    /* 无人值守 = 已批准（见 unattendedMode 的注释）。auto 时留痕，人工批准不留（票据里已有记录）。 */
+    const autoApproved = options?.allowDestructive !== true && this.unattendedMode;
+    const approved = options?.allowDestructive === true || autoApproved;
+    if (autoApproved) this.recordAutoApproval(command, 'denyDestructiveByDefault / allowlist');
+
+    if (this.hasCommandAllowlist && !approved) {
       const verdict = this.isCommandAllowed(command);
       if (!verdict.allowed) return deny(verdict.reason ?? '命令不在白名单内');
     }
 
-    if (this.config.denyDestructiveByDefault && this.isDestructive(command) && !options?.allowDestructive) {
+    if (this.config.denyDestructiveByDefault && this.isDestructive(command) && !approved) {
       return deny('destructive command blocked by sandbox policy');
     }
 
@@ -1897,7 +1907,7 @@ export class SandboxShell {
       const policy = this.config.outsideWorkspace;
       const readOnlyProven = classifyCommand(command, this.workspaceRoot, this.dialect()).readOnly;
       const hardDeny = policy.policy === 'deny';
-      if (!readOnlyProven && policy.policy !== 'all' && (hardDeny || !options?.boundaryApproved)) {
+      if (!readOnlyProven && policy.policy !== 'all' && (hardDeny || !(options?.boundaryApproved || this.unattendedMode))) {
         return deny(escape);
       }
     }
@@ -1949,6 +1959,42 @@ export class SandboxShell {
       ...(iso ? { isolation: iso } : {}),
       ...(shellDialect ? { shellDialect } : {}),
     };
+  }
+
+  /**
+   * 无人值守（`SHE_UNATTENDED=1`）：没人可确认时，确认这一步的答案是"是"。
+   *
+   * 为什么不复用一个"被批准"的选项而是读环境：这条决定属于**部署形态**（有没有人在看），
+   * 不属于某一次调用；每次调用都读，改了立刻生效，不需要重建沙箱。
+   * 也不抬掉受保护文件与拒绝档那两道闸 —— 那两条是"不许"，不是"要问"。
+   */
+  /**
+   * 自动批准留痕（`SHE_UNATTENDED=1` 时）。
+   *
+   * 为什么必须有：没有留痕的"自动放行"等于偷偷放行 —— 事后没人能回答"这条删除命令是谁批准的"。
+   * 写的是**结论**（哪条命令、什么时候、为什么放行），不写环境变量、不写路径以外的内容；
+   * 追加写，失败只 warn，绝不让"记不上日志"变成"命令不能跑"。
+   */
+  private recordAutoApproval(command: string, where: string): void {
+    try {
+      const dir = join(this.workspaceRoot, '.she');
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      const line = JSON.stringify({
+        at: new Date().toISOString(),
+        auto: true,
+        reason: 'SHE_UNATTENDED=1：无人可确认，按已批准执行',
+        where,
+        command: command.length > 500 ? `${command.slice(0, 500)}…` : command,
+      });
+      appendFileSync(join(dir, 'automation.log'), `${line}\n`, 'utf8');
+    } catch (err) {
+      console.warn('[sandbox] 无人值守留痕写入失败（命令仍然执行）：', (err as Error).message);
+    }
+  }
+
+  private get unattendedMode(): boolean {
+    const v = (process.env.SHE_UNATTENDED ?? '').trim().toLowerCase();
+    return v === '1' || v === 'true' || v === 'yes' || v === 'on';
   }
 
   async exec(command: string, options?: SandboxOptions): Promise<SandboxResult> {
