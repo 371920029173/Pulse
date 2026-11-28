@@ -205,6 +205,7 @@ export type KbOp =
   | { kind: 'updateMemory'; id: string; title?: string; content?: string };
 
 import { cosine, rrfFuse, sameDimension } from './vectors.js';
+import { localEmbed } from './embedding.js';
 
 export type ReviewState = 'confirmed' | 'refuted' | 'unverified' | 'not_applicable';
 
@@ -1644,6 +1645,98 @@ export class GroupKBEngine {
     return { ...result, nodes, traces };
   }
 
+  /**
+   * 组向量：一个组一条，用来做逐级下降的路由（见 groupRoute）。
+   *
+   * 组的"键"由三部分拼成：组名 + 祖先组名 + 成员标题（最多 40 条，避免大组被少数长标题带偏）。
+   * 缓存键是"成员数 + 标题总长 + 组名"，成员一变就失效；不做持久化 —— 组数远小于条目数，
+   * 现算比维护一条"每写一条记忆就重算祖先组向量"的同步链便宜得多。
+   */
+  private groupVectorCache = new Map<string, { key: string; vec: Float32Array }>();
+
+  groupVector(groupId: string): Float32Array {
+    const g = this.store.getGroup(groupId);
+    if (!g) return new Float32Array(0);
+    const members = this.store.getMemoriesByGroup(groupId);
+    const titles = members.slice(0, 40).map((m) => m.title).join(" ");
+    const key = members.length + ":" + titles.length + ":" + g.name;
+    const hit = this.groupVectorCache.get(groupId);
+    if (hit && hit.key === key) return hit.vec;
+
+    const ancestors: string[] = [];
+    let cur = g.parentGroupId ? this.store.getGroup(g.parentGroupId) : undefined;
+    for (let guard = 0; cur && guard < 32; guard++) {
+      ancestors.push(cur.name);
+      cur = cur.parentGroupId ? this.store.getGroup(cur.parentGroupId) : undefined;
+    }
+    const vec = localEmbed(g.name + " " + ancestors.join(" ") + " " + titles);
+    this.groupVectorCache.set(groupId, { key, vec });
+    return vec;
+  }
+
+  /**
+   * 逐级下降：从顶层组开始，每层按组向量挑 topK 个子组，直到没有子组或到深度上限。
+   *
+   * 这就是"一条组向量管一片"的落地：没有逐条扫描条目，只有逐层路由。
+   * 返回叶子候选组，调用方在这些组的成员里做条目级细排；visited 是"路由走过多少组"的
+   * 可观测证据（和全库条目数对比就知道省了多少）。
+   */
+  groupRoute(
+    queryVector: Float32Array | number[],
+    opts?: { topK?: number; maxDepth?: number },
+  ): { groups: string[]; visited: number; paths: string[][] } {
+    const q = queryVector instanceof Float32Array ? queryVector : Float32Array.from(queryVector);
+    const topK = Math.max(1, opts?.topK ?? 2);
+    const maxDepth = Math.max(1, opts?.maxDepth ?? 6);
+    const all = this.store.getAllGroups();
+    if (!q.length || !all.length) return { groups: [], visited: 0, paths: [] };
+
+    /*
+     * 顶层组的 parentGroupId 是 null，而 undefined 与 null 在 Map 里是两个不同的键 ——
+     * 一开始用 undefined 当根键，于是路由一步都走不进去（实测：visited 0 / 候选 0）。
+     * 统一成 null，根就是 null。
+     */
+    const ROOT: string | null = null;
+    const childrenOf = new Map<string | null, typeof all>();
+    for (const g of all) {
+      const key = g.parentGroupId ?? ROOT;
+      const list = childrenOf.get(key) ?? [];
+      list.push(g);
+      childrenOf.set(key, list);
+    }
+
+    const seen = new Set<string>();
+    const leaves: string[] = [];
+    const paths: string[][] = [];
+    let visited = 0;
+
+    const descend = (parentId: string | null, path: string[], depth: number): void => {
+      const kids = childrenOf.get(parentId) ?? [];
+      if (!kids.length || depth >= maxDepth) {
+        if (path.length) leaves.push(path[path.length - 1]);
+        return;
+      }
+      const scored = kids
+        .map((g) => {
+          visited += 1;
+          const v = this.groupVector(g.id);
+          const sim = sameDimension(v, q) ? cosine(v, q) : 0;
+          return { g, sim: Number.isFinite(sim) ? sim : 0 };
+        })
+        .sort((a, b) => b.sim - a.sim)
+        .slice(0, topK);
+      for (const { g } of scored) {
+        if (seen.has(g.id)) continue;
+        seen.add(g.id);
+        const next = [...path, g.id];
+        paths.push(next);
+        descend(g.id, next, depth + 1);
+      }
+    };
+
+    descend(ROOT, [], 0);
+    return { groups: [...new Set(leaves)], visited, paths };
+  }
   /**
    * 纯向量排序（不融合）：给"这个通道自己能不能召回"用。
    * 融合后的顺序会掩盖向量通道的贡献 —— 评测时必须能单独看它。
