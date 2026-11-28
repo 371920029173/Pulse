@@ -133,7 +133,12 @@ describe('kb_query 的返回体积', () => {
     const tools = engineWith([{ title: '长文档', content: LONG }]);
     const out = await tools.execute('kb_query', { query: '历史' });
     assert.ok(!out.includes('结尾只在这里出现'), `长正文不该整篇回显: ${out.slice(0, 300)}`);
-    assert.ok(out.length < LONG.length, '摘要必须比原文短');
+    /*
+     * 比的是**节点正文那一段**，不是整份输出 —— 输出里现在还带一行判定规则（"库是笔记，不是权威"），
+     * 那行与这条节点的长度无关。要守住的性质是「长正文被截断」。
+     */
+    const body = out.split('\n').find((l) => l.trimStart().startsWith('历史结论')) ?? '';
+    assert.ok(body.length > 0 && body.length < LONG.length, '摘要必须比原文短');
     assert.match(out, /full=true/, '要给出取回原文的办法，否则模型只能猜剩下的内容');
     assert.match(out, /摘要/, '被截断这件事必须说出来，不能悄悄改内容');
   });

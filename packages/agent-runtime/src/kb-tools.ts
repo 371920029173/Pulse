@@ -71,7 +71,13 @@ function renderFallback(result: KBQueryResultWithFallback): string[] {
   for (let i = 0; i < shown; i++) {
     const node = fb.nodes[i];
     const trace = fb.traces[i];
-    lines.push(`[兜底 ${i + 1}] ${node.title} (${node.kind})`);
+    /* 兜底列表同样带年龄与复核态 —— 没命中时模型最容易随手抓一条旧的当现状。 */
+    const fbReview = reviewOfMeta(node);
+    const fbAge = fbReview.state === 'not_applicable' ? '' : ageLabel(node);
+    lines.push(`[兜底 ${i + 1}] ${node.title} (${node.kind})${fbAge ? ` · ${fbAge}` : ''} · ${reviewLabel(node)}`);
+    if (fbReview.state === 'refuted') {
+      lines.push(`    ⚠ 复核结论：**不成立**${fbReview.note ? ` —— ${fbReview.note}` : ''}（不要把它当现状）`);
+    }
     if (trace?.groupPath.length) lines.push(`    group: ${trace.groupPath.join(' | ')}`);
     const one = node.content.replace(/\s+/g, ' ').trim();
     lines.push(`    ${one.length > KB_FALLBACK_PREVIEW_CHARS ? `${one.slice(0, KB_FALLBACK_PREVIEW_CHARS)}…` : one}`);
@@ -112,6 +118,39 @@ export interface KBToolOptions {
    * deliverable, back to the parent, who decides whether the claim is worth keeping.
    */
   readOnly?: boolean;
+}
+
+/**
+ * 一条记忆的"年龄"标签：越旧越要提醒它可能过时。
+ *
+ * 阈值取 14 天：这个仓库的结论大多带具体日期与文件行号，两周之内基本还站得住；超过两周，代码
+ * 与配置很可能已经变了（实测：2026-10 的"窗口按 128k 判断"在 11 月就已经是错的）。
+ */
+/** 复核状态的中文标签（kb_query 每行用）。 */
+export function reviewLabel(mem: { metadata?: Record<string, unknown> }): string {
+  const r = reviewOfMeta(mem);
+  if (r.state === 'confirmed') return '已复核·成立';
+  if (r.state === 'refuted') return '已复核·**不成立**';
+  if (r.state === 'not_applicable') return '无需复核';
+  return '未复核';
+}
+
+/** 从 metadata 读复核状态；缺省 = 未复核。 */
+export function reviewOfMeta(mem: { metadata?: Record<string, unknown> }): { state: string; at: number; note?: string } {
+  const raw = (mem.metadata ?? {})['review'] as { state?: string; at?: number; note?: string } | undefined;
+  if (!raw || typeof raw !== 'object' || typeof raw.state !== 'string') return { state: 'unverified', at: 0 };
+  return { state: raw.state, at: typeof raw.at === 'number' ? raw.at : 0, ...(raw.note ? { note: raw.note } : {}) };
+}
+
+export function ageLabel(node: { updatedAt?: number; createdAt?: number }): string {
+  const at = node.updatedAt ?? node.createdAt;
+  if (!at || !Number.isFinite(at)) return '';
+  const days = Math.floor((Date.now() - at) / 86_400_000);
+  if (days < 0) return '';
+  if (days === 0) return '今天写入';
+  if (days === 1) return '1 天前';
+  if (days < 14) return `${days} 天前`;
+  return `${days} 天前 · **未复核**`;
 }
 
 export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBToolSet {
@@ -200,6 +239,13 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
 
       const lines: string[] = [];
       lines.push(`Found ${result.nodes.length} nodes across ${result.groupsVisited.length} groups (${result.queryTimeMs.toFixed(1)}ms, ${result.totalNodesScanned} scanned)${omitted > 0 ? `，列出前 ${shown} 条` : ''}`);
+      /*
+       * 这一行是给模型的**判定规则**，不是给用户的免责声明：库是笔记，不是权威。
+       * 没有它，模型会把三周前的"当前配置是 X"当成现在还是 X。
+       */
+      if (result.nodes.length > 0) {
+        lines.push('注意：库里的条目是**当时的观察**，不是现在的事实。带日期较久的（尤其 fact / 关于配置、路径、端口、行为）要以仓库现状为准；冲突就用 kb_edit 原地更正，或 kb_retire 退役并写 reason。');
+      }
       lines.push('');
 
       let clipped = 0;
@@ -211,7 +257,23 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
           : trace?.activationLevel.toFixed(3);
         const retired = retirementOf(node);
         const version = versionOf(node);
-        lines.push(`[${i + 1}] ${node.title} (${node.kind}) score=${score}${version > 1 ? ` v${version}` : ''}${retired ? ' [已退役]' : ''}`);
+        /*
+         * 每行带上**年龄**。
+         *
+         * 用户在 2026-11-27 指出：模型会把结论写进库，却不知道结论会过时 —— 检索结果里一条
+         * 2026-10-05 的 fact 和一条今天的长得一模一样，于是它照着复述。年龄必须出现在**读到的那一行**，
+         * 而不是靠模型自己想起来去看 metadata。
+         */
+        /*
+         * 年龄只在"这条需要复核"时才印。
+         *
+         * 用户 2026-11-27：KB 里不只有结论 —— 偏好、操作过程、事故时间线不需要复核。对它们印
+         * 「21 天前 · 未复核」等于每一条都在喊狼来了，真正的风险反而被淹掉。
+         */
+        const review = reviewOfMeta(node);
+        const reviewTag = reviewLabel(node);
+        const age = review.state === 'not_applicable' ? '' : ageLabel(node);
+        lines.push(`[${i + 1}] ${node.title} (${node.kind}) score=${score}${version > 1 ? ` v${version}` : ''}${retired ? ' [已退役]' : ''}${age ? ` · ${age}` : ''} · ${reviewTag}`);
         if (trace?.groupPath.length) {
           lines.push(`    group: ${trace.groupPath.join(' | ')}`);
         }
@@ -224,6 +286,13 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
         }
         if (retired) {
           lines.push(`    退役原因：${retired.reason}${retired.replacedBy ? `；替代节点：${retired.replacedBy}` : ''}`);
+        }
+        /*
+         * 已判"不成立"的节点必须当场拦住：它还在库里、还可能被检索到（历史值钱），
+         * 但绝不能当事实用。所以把"现在是什么"一起印出来。
+         */
+        if (review.state === 'refuted') {
+          lines.push(`    ⚠ 复核结论：**不成立**${review.note ? ` —— ${review.note}` : ''}（不要把它当现状；要更新就 kb_edit 重写正文，或 kb_retire 退役）`);
         }
         const recallWhen = (node.metadata as Record<string, unknown> | undefined)?.recallWhen;
         if (typeof recallWhen === 'string' && recallWhen.trim()) lines.push(`    召回条件：${recallWhen.trim()}`);
@@ -648,6 +717,69 @@ function suggestCrossGroupNeighbour(
       return `已退役节点「${mem.title}」[Node: ${nodeId}]（原因：${reason}${replacedBy ? `；替代节点：${replacedBy}` : ''}）。`
         + '默认检索不再返回它；原文、历史和边都保留，kb_query 带 includeRetired=true 仍可见；'
         + `恢复：kb_retire nodeId=${nodeId} restore=true。`;
+    },
+  );
+
+  /*
+   * 复核状态（2026-11-27）。
+   *
+   * 用户的观察：模型总把结论写进库，但它不知道结论会过时 —— 一条 10-05 的「窗口按 128k 判断」
+   * 和今天的看起来一模一样，于是被当现状复述。
+   *
+   * 四态里 `not_applicable` 是关键的第四种：**KB 里不只有结论**。偏好、操作过程、事故时间线、
+   * 样本数据没有"现在还成立吗"这回事，标成 not_applicable 之后就不会再被反复提醒去复核 ——
+   * 否则每条都在喊，真正的风险反而被淹掉。
+   */
+  reg(
+    {
+      name: 'kb_review',
+      description: 'Mark whether a memory still holds. Four states: confirmed = I checked, it still holds; '
+        + 'refuted = I checked, it no longer holds (note is REQUIRED: say what is true now); '
+        + 'unverified = not checked yet (the default); not_applicable = this kind of note needs no review '
+        + '(preferences, procedures, incident timelines, sample data — it is not a claim about the present). '
+        + 'Use this instead of writing a second contradicting node.',
+      parameters: {
+        type: 'object',
+        properties: {
+          nodeId: { type: 'string', description: 'Id of the node (the [Node: …] from kb_query)' },
+          state: {
+            type: 'string',
+            enum: ['confirmed', 'refuted', 'unverified', 'not_applicable'],
+            description: 'confirmed / refuted / unverified / not_applicable',
+          },
+          note: { type: 'string', description: 'Required for refuted: what is true now. Optional otherwise.' },
+        },
+        required: ['nodeId', 'state'],
+      },
+    },
+    async (args) => {
+      if (opts?.readOnly) return READ_ONLY_REFUSAL;
+      const nodeId = String(args.nodeId ?? '').trim();
+      if (!nodeId) return 'Error: 必须给 nodeId（kb_query 结果里的 [Node: …]）';
+      const state = String(args.state ?? '').trim() as 'confirmed' | 'refuted' | 'unverified' | 'not_applicable';
+      const allowed = ['confirmed', 'refuted', 'unverified', 'not_applicable'];
+      if (!allowed.includes(state)) {
+        return `Error: state 只能是 ${allowed.join(' / ')}（"需不需要复核"是问题的一部分，别省略）`;
+      }
+      const mem: MemoryNode | undefined = engine['store'].getMemory(nodeId);
+      if (!mem) return `Error: Memory not found: ${nodeId}`;
+      const note = typeof args.note === 'string' ? args.note.trim() : '';
+      if (state === 'refuted' && !note) {
+        return 'Error: 标成"不成立"必须写 note：现在已经是什么。下一个人只知道旧的错了、不知道该信什么，等于没修。';
+      }
+      try {
+        engine.setReview(nodeId, state, note);
+      } catch (err) {
+        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      const label = state === 'confirmed' ? '已复核·成立'
+        : state === 'refuted' ? '已复核·不成立'
+          : state === 'not_applicable' ? '无需复核（不是关于现状的断言）'
+            : '未复核';
+      return `已记录「${mem.title}」[Node: ${nodeId}]：${label}${note ? `（${note}）` : ''}。`
+        + (state === 'refuted'
+          ? ' 它的正文还是旧的 —— 现在就用 kb_edit 改成本次核对到的实际情况，或者 kb_retire 退役。'
+          : '');
     },
   );
 

@@ -31,6 +31,22 @@ const API_ORIGIN = process.env.SHE_API_ORIGIN || `http://127.0.0.1:${process.env
 const API_HEALTH = `${API_ORIGIN}/api/health`;
 /** Same convention for the Vite dev server; only consulted when this shell starts on its own. */
 const UI_DEV_URL = process.env.SHE_UI_URL || `http://127.0.0.1:${process.env.SHE_UI_PORT || '5578'}`;
+/**
+ * 后端进程的堆上限（MB）。
+ *
+ * 默认 12288：这台机器 31.8 GB 内存，Node 默认 old-space 只有 ~4 GB，而一个 61.9 MB 的会话转写
+ * 反序列化后是几百 MB 的 JS 对象 —— 46 个会话一起读就撞死了（2026-11-22 两次 OOM，堆 4039/4148 MB）。
+ * 抬到 12 GB 是**给机器给得起的余量**，不是根治；根治是"别一次读全部"（session-store 已惰性）。
+ * 用 SHE_MAX_OLD_SPACE_MB 覆盖；设 0 表示"不干预，用 Node 默认"。
+ */
+const HEAP_MB = (() => {
+  const raw = Number(process.env.SHE_MAX_OLD_SPACE_MB);
+  if (Number.isFinite(raw) && raw >= 0) return raw;
+  return 12288;
+})();
+/** 传给 node 的命令行参数（空数组 = 不干预）。 */
+const HEAP_ARGS = HEAP_MB > 0 ? [`--max-old-space-size=${Math.round(HEAP_MB)}`] : [];
+
 /** When '0', the desktop will not spawn anything — it only attaches. */
 const START_OWN = IS_PACKAGED ? true : process.env.SHE_ELECTRON_SPAWN !== '0';
 /** pnpm is a .cmd shim on Windows; naming it explicitly avoids PATH surprises. */
@@ -372,7 +388,7 @@ async function ensureBackend() {
       if (!fs.existsSync(nodeBin) || !fs.existsSync(entry)) {
         problems.push('安装包缺少 runtime（node.exe 或 server），请重装 Pulse');
       } else {
-        spawnSupervised(nodeBin, [entry], 'server', {
+        spawnSupervised(nodeBin, [...HEAP_ARGS, entry], 'server', {
           cwd: serverDir,
           shell: false,
           env: {
@@ -394,6 +410,10 @@ async function ensureBackend() {
     } else {
       log('starting API…');
       spawnSupervised(PNPM, ['--filter', '@she/server', 'dev'], 'server', {
+        /* pnpm 起的是孙子进程，命令行 flag 传不进去，只能走 NODE_OPTIONS。 */
+        env: HEAP_MB > 0
+          ? { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --max-old-space-size=${Math.round(HEAP_MB)}`.trim() }
+          : {},
         isHealthy: async () => {
           try { await waitHttp(API_HEALTH, 1200); return true; } catch { return false; }
         },
@@ -490,7 +510,7 @@ function spawnWorkspaceBackend(root, port) {
   delete env.SHE_KB_PATH;
   if (IS_PACKAGED) env.SHE_UI_DIR = path.join(process.resourcesPath, 'runtime', 'ui');
 
-  const child = spawn(nodeBin, ['dist/index.js'], {
+  const child = spawn(nodeBin, [...HEAP_ARGS, 'dist/index.js'], {
     cwd: serverDir,
     stdio: ['ignore', out, out],
     windowsHide: true,

@@ -39,3 +39,4 @@ logs/
 # Stray nested copy of packages/desktop/runtime that has appeared under packages/server; never source.
 packages/server/packages/
 
+.aider*

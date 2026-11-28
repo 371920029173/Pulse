@@ -496,12 +496,16 @@ export class SessionStore {
       Object.defineProperty(s, 'messages', {
         configurable: true,
         /*
-         * enumerable: true —— 这一点是必须的：`/api/sessions/:id` 这类接口是直接把会话对象
-         * JSON.stringify 出去的，不可枚举的属性会被**静默丢掉**（实测：subagent 检查脚本读到的
-         * detail 里没有 messages，10 条判据一起红）。索引快照那边用"逐键复制跳过 messages"，
-         * 所以可枚举不会把转写带进索引。
+         * **enumerable: false 是安全边界，不是疏忽。**
+         *
+         * 曾经为了修"详情接口没有 messages"把它设成 true，结果：**任何**对这个会话对象的
+         * JSON.stringify（包括列表接口）都会触发访问器，把每条会话的整份转写读进堆 ——
+         * 45 个会话 95.8 MB 转写，2026-11-22 14:33 实测撞死：堆 4039 / 上限 4148 MB。
+         *
+         * 现在改成"惰性 + 不可枚举"：序列化永不触发它；需要 messages 的地方**显式**读
+         * （`/api/sessions/:id` 两条分支都显式给 messages）。
          */
-        enumerable: true,
+        enumerable: false,
         get: () => {
           if (cached) return cached;
           const { messages, count } = this.readMessages(id);

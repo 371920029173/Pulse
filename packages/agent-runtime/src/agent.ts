@@ -92,6 +92,8 @@ import {
   breakdownRequest,
   calibrateCharsPerToken,
   chooseCutIndex,
+  digestMessage,
+  compactionCut,
   CHARS_PER_TOKEN,
   digestSourceText,
   estimateRequest,
@@ -3943,8 +3945,14 @@ export class Agent {
     let keep = Math.min(targetKeep, Math.max(1_000, ceiling - overhead - digestReserve));
     let cut = chooseCutIndex(requestFacing, keep);
     for (let attempt = 0; attempt < 8 && cut > 0; attempt++) {
-      const keptTail = estimateRequest(requestFacing.slice(cut), 0, perToken).tokens;
-      if (keptTail + overhead + digestReserve <= ceiling) break;
+      /* 定位「折完仍超窗口」用：四个数都打出来，别猜。 */
+    const keptTail = estimateRequest(requestFacing.slice(cut), 0, perToken).tokens;
+
+      /*
+       * 留 6% 余量：digestReserve 是**估算的**摘要体积，实际摘要可能比它大（实测 40k 窗口下超了 73 tokens）。
+       * 撞线的代价是模型端直接拒绝，所以宁可多折一点。
+       */
+      if (keptTail + overhead + digestReserve <= ceiling * 0.94) break;
       keep = Math.max(500, Math.floor(keep * 0.75));
       cut = chooseCutIndex(requestFacing, keep);
     }

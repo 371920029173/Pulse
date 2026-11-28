@@ -1,4 +1,6 @@
 export { KBStore } from './store.js';
+export { reviewOf, KB_REVIEW_KEY } from './engine.js';
+export type { ReviewState, KBReview } from './engine.js';
 export { activationReport } from './activation.js';
 export type { ActivationRow, ActivationReport } from './activation.js';
 export type { CreateGroupInput, CreateMemoryInput, CreateEdgeInput, WeightedQueryTerm } from './store.js';

@@ -199,6 +199,33 @@ export type KbOp =
   | { kind: 'mergeGroups'; from: string; into: string }
   | { kind: 'updateMemory'; id: string; title?: string; content?: string };
 
+export type ReviewState = 'confirmed' | 'refuted' | 'unverified' | 'not_applicable';
+
+/** 复核状态存在 metadata 的这个键下（与 retired 并列，不动 schema）。 */
+export const KB_REVIEW_KEY = 'review';
+
+export interface KBReview {
+  state: ReviewState;
+  at: number;
+  /** `refuted` 必填：现在是什么。 */
+  note?: string;
+}
+
+/** 读一条记忆的复核状态；没有就是 `unverified`（旧条目的默认值）。 */
+export function reviewOf(mem: { metadata?: Record<string, unknown> }): KBReview {
+  const raw = (mem.metadata ?? {})[KB_REVIEW_KEY] as Partial<KBReview> | undefined;
+  if (!raw || typeof raw !== 'object' || typeof raw.state !== 'string') {
+    return { state: 'unverified', at: 0 };
+  }
+  const state = raw.state as ReviewState;
+  const known: ReviewState[] = ['confirmed', 'refuted', 'unverified', 'not_applicable'];
+  return {
+    state: known.includes(state) ? state : 'unverified',
+    at: typeof raw.at === 'number' ? raw.at : 0,
+    ...(typeof raw.note === 'string' && raw.note ? { note: raw.note } : {}),
+  };
+}
+
 export class GroupKBEngine {
   private store: KBStore;
   private config: SheConfig['kb'];
@@ -912,6 +939,31 @@ export class GroupKBEngine {
         ...(opts.replacedBy ? { replacedBy: opts.replacedBy } : {}),
       };
       return this.store.updateMemory(id, { metadata: { ...mem.metadata, [KB_RETIRED_KEY]: retirement } });
+    });
+  }
+
+  /**
+   * 复核状态。
+   *
+   * 四态，缺一不可：
+   *   · `confirmed`       核对过，结论现在仍成立
+   *   · `refuted`         核对过，结论已经不成立（必须写 note：现在是什么）
+   *   · `unverified`      还没核对（默认；旧条目就是这个状态）
+   *   · `not_applicable`  **不需要复核** —— 偏好、操作过程、事故时间线、样本数据这类不是"现在的断言"
+   *
+   * 为什么 `not_applicable` 是必需的一态：KB 里不只有结论。少了它，模型会对每一条都写「已复核」
+   * （噪声）或者对每一条都提「未复核」（同样淹掉真正的风险）。
+   */
+  setReview(id: string, state: ReviewState, note?: string): MemoryNode {
+    return this.store.transaction(() => {
+      const mem = this.store.getMemory(id);
+      if (!mem) throw new Error(`Memory not found: ${id}`);
+      const text = (note ?? '').trim();
+      if (state === 'refuted' && !text) {
+        throw new Error('标成"不成立"必须写 note：现在已经是什么（否则下一个人只知道旧的错了，不知道该信什么）');
+      }
+      const review: KBReview = { state, at: Date.now(), ...(text ? { note: text } : {}) };
+      return this.store.updateMemory(id, { metadata: { ...mem.metadata, [KB_REVIEW_KEY]: review } });
     });
   }
 

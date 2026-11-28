@@ -120,8 +120,33 @@ class StubProvider implements LLMProvider {
 }
 
 let dir: string;
-beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'she-ceiling-')); });
-afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+/*
+ * 环境隔离：别的套件会改 process.env（reasoning echo、context 阈值、轮数上限…），而 agent 在
+ * **构造时**读 env。全跑时那些值会漏到本文件里，于是「折完装进窗口」这类边界判据忽红忽绿
+ * （实测：单独跑 40k 窗口通过，全跑时 after=40,073）。
+ * 这里在每条用例前后把 SHE_* 全量快照/还原 —— 判据必须自己管好环境。
+ */
+const envSnapshot = new Map<string, string | undefined>();
+const captureEnv = () => {
+  envSnapshot.clear();
+  for (const k of Object.keys(process.env)) if (k.startsWith('SHE_')) envSnapshot.set(k, process.env[k]);
+};
+const restoreEnv = () => {
+  for (const k of Object.keys(process.env)) if (k.startsWith('SHE_') && !envSnapshot.has(k)) delete process.env[k];
+  for (const [k, v] of envSnapshot) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+};
+beforeEach(() => {
+  captureEnv();
+  for (const k of Object.keys(process.env)) if (k.startsWith('SHE_')) delete process.env[k];
+  dir = mkdtempSync(join(tmpdir(), 'she-ceiling-'));
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  restoreEnv();
+});
 
 const BASE_LLM = {
   provider: 'openai', model: 'stub', baseUrl: 'http://x', apiKey: 'k',

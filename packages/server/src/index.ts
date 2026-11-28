@@ -5903,7 +5903,13 @@ router.get('/api/fs/tree', (req, res) => {
       sendJSON(res, { ...found.session, messages: fromLive });
       return;
     }
-    sendJSON(res, found.session);
+    /*
+     * 没有 live 历史（进程重启过 / 这条会话没被激活）时，仍然要显式把转写带上。
+     *
+     * 惰性访问器是**不可枚举**的，所以 `sendJSON(res, found.session)` 会静默少掉 messages，
+     * 界面点开就是空白页。这里显式读一次：只读这一条，不是全部。
+     */
+    sendJSON(res, { ...found.session, messages: found.session.messages });
   });
 
   router.put('/api/sessions/:id', async (req, res, params) => {
