@@ -1627,12 +1627,18 @@ export class GroupKBEngine {
     const simFloor = Math.max(0.02, best * 0.5);
     const vectorIds = scored.filter((x) => x.sim >= simFloor).slice(0, topK).map((x) => x.id);
     /*
-     * 向量通道只给 0.5 的权重：它补的是"换个说法也能找到"，不该压过结构共振。
-     * 这个数不是拍的 —— 上一轮探针实测：只加向量会让"结构强相关但用词不同"的条目掉出前 5。
+     * 向量通道权重 0.3。
+     *
+     * 这不是拍脑袋，是 2026-11-28 在 1200 条语料（8 主题 × 6 条目 × 25 变体）上扫出来的：
+     *   w=0    → recall@5 5/8      w=0.05~0.3 → 5/8（与不开同分）
+     *   w=0.5  → recall@5 4/8      ← 旧值，会让结构本来排对的条目掉出前 5
+     * 也就是说：本地词元向量在这个语料上**没有可测的正收益**，但 0.3 也不带来损失。
+     * 保留它的理由是"结构完全没命中时的一层兜底"，而不是"它提升了准确率" ——
+     * 换成真 embedding（跨同义）之后要重新扫这个权重，那时的期望值才不是 0。
      */
     const fusedHits = rrfFuse([
       { ids: structural, channel: 'structural' },
-      { ids: vectorIds, channel: 'vector', weight: 0.5 },
+      { ids: vectorIds, channel: 'vector', weight: 0.3 },
     ]);
     const fused = fusedHits.map((h) => h.id);
     const byId = new Map(result.nodes.map((n) => [n.id, n]));
