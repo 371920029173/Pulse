@@ -1,7 +1,24 @@
 import type { ToolDefinition, EdgeKind, KBQueryResult, MemoryNode } from '@she/shared';
 import { proposeRecallWhen } from './kb-recall-propose.js';
 import type { GroupKBEngine, KBMemoryPatch, KBReviseResult, KBRetirement, KBQueryResultWithFallback } from '@she/kb';
-import { KB_RETIRED_KEY, KB_VERSION_KEY } from '@she/kb';
+import { KB_RETIRED_KEY, KB_VERSION_KEY, embeddingConfigFromEnv, embedTexts } from '@she/kb';
+
+
+/*
+ * 查询文本 → 向量。**默认关**：没有 SHE_KB_EMBEDDINGS=on/auto 或没有 key 时返回 null，
+ * 调用方据此完全跳过向量路径（不是"空向量导致结果变差"）。
+ * 失败一律降级为 null：查库不该因为一次可选的网络往返而失败。
+ */
+async function embedQueryVector(text: string): Promise<Float32Array | null> {
+  try {
+    const cfg = embeddingConfigFromEnv();
+    if (!cfg.enabled) return null;
+    const [v] = await embedTexts([text], cfg);
+    return v ? Float32Array.from(v) : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface KBToolSet {
   definitions: ToolDefinition[];
@@ -218,7 +235,13 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
       const budget = args.budget as number | undefined;
       const full = args.full === true;
       const includeRetired = args.includeRetired === true;
-      const result = engine.query(query, includeRetired ? { budget, includeRetired } : { budget });
+      /*
+       * 向量第三通道（默认关）：开关与 key 都不在时 embedQueryVector() 立刻返回 null，
+       * 于是 result 与以前**逐字节相同** —— 这是"off 就是零影响"的落点。
+       */
+      const base = engine.query(query, includeRetired ? { budget, includeRetired } : { budget });
+      const qvec = await embedQueryVector(query);
+      const result = qvec ? engine.fuseVectors(base, qvec) : base;
 
       // Surface the structured result so the UI trace panel can render it.
       opts?.onQueryResult?.(result);
