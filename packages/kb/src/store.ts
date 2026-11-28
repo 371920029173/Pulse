@@ -780,6 +780,31 @@ export class KBStore {
   }
 
   /** 扫描用：只取“有向量的记忆”，并带上它的 id。 */
+  /**
+   * 按 id 批量取向量 —— 结构通道筛出候选后，只取这两三百条。
+   *
+   * 为什么必须分块：SQLite 的变量上限是 999，2.5 万条候选直接 IN 会报
+   * "too many SQL variables"；400 一块留足余量。
+   */
+  getVectorsByIds(ids: readonly string[]): Array<{ id: string; dim: number; model: string; vec: Float32Array }> {
+    if (ids.length === 0) return [];
+    const out: Array<{ id: string; dim: number; model: string; vec: Float32Array }> = [];
+    const CHUNK = 400;
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const chunk = ids.slice(i, i + CHUNK);
+      const holes = chunk.map(() => '?').join(',');
+      const rows = this.db.prepare(
+        'SELECT memory_id, dim, model, vec FROM vec_memories WHERE memory_id IN (' + holes + ')',
+      ).all(...chunk) as Array<{ memory_id: string; dim: number; model: string; vec: Buffer }>;
+      for (const r of rows) {
+        const vec = new Float32Array(r.dim);
+        for (let k = 0; k < r.dim; k++) vec[k] = r.vec.readFloatLE(k * 4);
+        out.push({ id: r.memory_id, dim: r.dim, model: r.model, vec });
+      }
+    }
+    return out;
+  }
+
   listVectors(limit = 200_000): Array<{ id: string; dim: number; model: string; vec: Float32Array }> {
     const rows = this.db.prepare(
       'SELECT memory_id, dim, model, vec FROM vec_memories ORDER BY updated_at DESC LIMIT ?',

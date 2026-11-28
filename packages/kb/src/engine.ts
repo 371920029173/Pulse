@@ -33,6 +33,11 @@ export interface KBFallbackResult {
 /** `KBQueryResult` plus the fallback pass. */
 export interface KBQueryResultWithFallback extends KBQueryResult {
   fallback?: KBFallbackResult;
+  /**
+   * 超图激活出的候选集（组结构的产物）。向量通道**只在这里面比较** ——
+   * 这是"组结构先筛、向量再重排"的两级检索，而不是两条通道各自扫全库投票。
+   */
+  candidateIds?: string[];
 }
 
 /** A group's derived vocabulary (see `groupConcepts`), cached per store generation. */
@@ -1577,8 +1582,18 @@ export class GroupKBEngine {
     const q = queryVector instanceof Float32Array ? queryVector : Float32Array.from(queryVector);
     if (!q.length) return result;
 
+    /*
+     * **只在结构筛出的候选里比**（这是"组结构 + 向量"的真融合，不是两条通道各自扫全库再投票）。
+     * 没有候选（库里没建图/这次一个都没激活）时才退回全库 —— 那是兜底，不是默认路径。
+     */
+    const candidates = Array.isArray(result.candidateIds) && result.candidateIds.length
+      ? result.candidateIds
+      : null;
+    const pool = candidates
+      ? this.store.getVectorsByIds([...new Set([...candidates, ...result.nodes.map((n) => n.id)])])
+      : this.store.listVectors();
     const scored: Array<{ id: string; sim: number }> = [];
-    for (const v of this.store.listVectors()) {
+    for (const v of pool) {
       if (!sameDimension(v.vec, q)) continue;
       const sim = cosine(v.vec, q);
       if (Number.isFinite(sim)) scored.push({ id: v.id, sim });
@@ -2084,6 +2099,7 @@ export class GroupKBEngine {
 
     return {
       nodes,
+      candidateIds: [...activationMap.keys()],
       traces,
       groupsVisited: [...groupsVisited],
       totalNodesScanned: counter.n,
