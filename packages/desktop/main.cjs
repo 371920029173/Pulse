@@ -27,8 +27,18 @@ if (process.platform === 'win32') {
  * bound at all and `resolvePreferredPort` moves the API elsewhere. Measured: `/api/health` answered
  * 200 on the moved port at the same moment this shell logged 「API 未运行」 and drew the failure page.
  */
-const API_ORIGIN = process.env.SHE_API_ORIGIN || `http://127.0.0.1:${process.env.SHE_PORT || '5577'}`;
-const API_HEALTH = `${API_ORIGIN}/api/health`;
+/*
+ * 可变：端口自愈会改它（见 pickFreePort）。声明成 let 是刻意的 —— 曾经因为"探测地址与服务
+ * 实际监听的端口"两处不一致，出现过"后端 200 却没被识别"的故障（见上面的说明）。
+ */
+let API_ORIGIN = process.env.SHE_API_ORIGIN || `http://127.0.0.1:${process.env.SHE_PORT || '5577'}`;
+let API_HEALTH = `${API_ORIGIN}/api/health`;
+
+/** 把 API_ORIGIN / API_HEALTH 同时切到某个端口（永远成对改，不单独改一个）。 */
+function useApiPort(port) {
+  API_ORIGIN = `http://127.0.0.1:${port}`;
+  API_HEALTH = `${API_ORIGIN}/api/health`;
+}
 /** Same convention for the Vite dev server; only consulted when this shell starts on its own. */
 const UI_DEV_URL = process.env.SHE_UI_URL || `http://127.0.0.1:${process.env.SHE_UI_PORT || '5578'}`;
 /**
@@ -332,6 +342,20 @@ function portInUse(port) {
 // ─── backend bring-up ───────────────────────────────────────────────────────
 
 /**
+ * 找一个能监听的端口：先试首选，再往后试 30 个。
+ *
+ * 为什么需要：Hyper-V 会预留端口段，5577 在某些机器上根本绑不上；残留进程也会占着它。
+ * 用户双击图标时期待的是"能用"，不是"去改配置里的端口号"。
+ */
+async function pickFreePort(preferred) {
+  for (let i = 0; i < 30; i++) {
+    const port = preferred + i;
+    if (!(await portInUse(port))) return port;
+  }
+  return preferred; /* 30 个都被占：返回首选，让后面的错误信息如实报出来 */
+}
+
+/**
  * Ensure an API origin and a UI origin are reachable, spawning what is missing.
  *
  * Returns `{ url, problems }` — the caller decides what to do about failures
@@ -367,6 +391,16 @@ async function ensureBackend() {
       const uiDir = path.join(runtime, 'ui');
       const ud = dataRoot();
       const workspace = process.env.SHE_WORKSPACE || path.join(ud, 'workspace');
+      /*
+       * 端口自愈：5577 被占就往后找，并把探测地址一起改掉（两处必须成对）。
+       * 只在真的占了的时候才换 —— 正常情况下端口不变，界面上显示的地址也不变。
+       */
+      const preferredPort = Number(process.env.SHE_PORT || 5577);
+      const port = await pickFreePort(preferredPort);
+      if (port !== preferredPort) {
+        log(`端口 ${preferredPort} 被占用，改用 ${port}`);
+        useApiPort(port);
+      }
       try { fs.mkdirSync(workspace, { recursive: true }); } catch { /* ignore */ }
       try { fs.mkdirSync(path.join(workspace, '.she', 'skills'), { recursive: true }); } catch { /* ignore */ }
       // Seed bundled skills once (do not overwrite user edits).
@@ -393,7 +427,7 @@ async function ensureBackend() {
           shell: false,
           env: {
             SHE_UI_DIR: uiDir,
-            SHE_PORT: process.env.SHE_PORT || '5577',
+            SHE_PORT: String(port),
             SHE_HOST: '127.0.0.1',
             SHE_WORKSPACE: workspace,
             // Do not invent a global SHE_KB_PATH. An unset path stores the
