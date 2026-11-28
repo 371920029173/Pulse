@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import type { Group, MemoryNode, Edge, GroupStats, EdgeKind } from '@she/shared';
 import { randomUUID } from 'node:crypto';
+import { encodeVector } from './vectors.js';
 
 // ─── Row types for SQLite serialization ───
 
@@ -780,6 +781,34 @@ export class KBStore {
   }
 
   /** 扫描用：只取“有向量的记忆”，并带上它的 id。 */
+  /**
+   * 批量写向量：500 条一个事务。
+   *
+   * 为什么必须包事务：单条 putVector 每次 autocommit，2.5 万条回填实测 600 秒没写完 ——
+   * 那不是"慢一点"，是回填这条路走不通。包事务后同样的量是秒级（见 s3 的实测数字）。
+   * 一只包 500 条而不是一次全包：事务太大时 WAL 会涨得很厉害，而 500 条已经摊薄了开销。
+   */
+  putVectorsBulk(rows: Array<{ id: string; vec: Float32Array; model: string }>): number {
+    if (rows.length === 0) return 0;
+    const stmt = this.db.prepare(
+      "INSERT INTO vec_memories (memory_id, dim, model, vec, updated_at) VALUES (?, ?, ?, ?, ?) "
+      + "ON CONFLICT(memory_id) DO UPDATE SET dim = excluded.dim, model = excluded.model, vec = excluded.vec, updated_at = excluded.updated_at",
+    );
+    const now = Date.now();
+    let written = 0;
+    const BATCH = 500;
+    for (let i = 0; i < rows.length; i += BATCH) {
+      const slice = rows.slice(i, i + BATCH);
+      const run = this.db.transaction(() => {
+        for (const r of slice) {
+          stmt.run(r.id, r.vec.length, r.model, encodeVector(Array.from(r.vec)), now);
+          written += 1;
+        }
+      });
+      run();
+    }
+    return written;
+  }
   /**
    * 按 id 批量取向量 —— 结构通道筛出候选后，只取这两三百条。
    *

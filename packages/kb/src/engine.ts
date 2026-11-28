@@ -1587,9 +1587,21 @@ export class GroupKBEngine {
      * **只在结构筛出的候选里比**（这是"组结构 + 向量"的真融合，不是两条通道各自扫全库再投票）。
      * 没有候选（库里没建图/这次一个都没激活）时才退回全库 —— 那是兜底，不是默认路径。
      */
-    const candidates = Array.isArray(result.candidateIds) && result.candidateIds.length
+    let candidates: string[] | null = Array.isArray(result.candidateIds) && result.candidateIds.length
       ? result.candidateIds
       : null;
+    /*
+     * 没有激活集合时（刚建库、或这一轮结构通道没激活任何节点），用**组向量路由**筛候选：
+     * 从根逐层下降挑出叶子组，取这些组的成员。这比退回全库强得多 —— 全库比较时
+     * 相似度分布会塌到 0.03-0.05 的噪声区（实测），局部比较才拉得开。
+     */
+    if (!candidates) {
+      const route = this.groupRoute(q, { topK: 2 });
+      if (route.groups.length) {
+        const ids = route.groups.flatMap((gid) => this.store.getMemoriesByGroup(gid).map((m) => m.id));
+        if (ids.length) candidates = ids;
+      }
+    }
     const pool = candidates
       ? this.store.getVectorsByIds([...new Set([...candidates, ...result.nodes.map((n) => n.id)])])
       : this.store.listVectors();
