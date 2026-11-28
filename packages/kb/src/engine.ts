@@ -199,6 +199,8 @@ export type KbOp =
   | { kind: 'mergeGroups'; from: string; into: string }
   | { kind: 'updateMemory'; id: string; title?: string; content?: string };
 
+import { cosine, rrfFuse, sameDimension } from './vectors.js';
+
 export type ReviewState = 'confirmed' | 'refuted' | 'unverified' | 'not_applicable';
 
 /** 复核状态存在 metadata 的这个键下（与 retired 并列，不动 schema）。 */
@@ -1555,6 +1557,67 @@ export class GroupKBEngine {
     let text = `知识库：${groups.length} 组 / ${total} 条。最大的几组：\n${lines.map((l) => `- ${l}`).join('\n')}`;
     if (text.length > maxChars) text = `${text.slice(0, maxChars)}…`;
     return text;
+  }
+
+  /**
+   * 向量第三通道的**纯排序融合**：给定查询向量，把余弦 top-20 与现有名次做 RRF。
+   *
+   * 三条边界，都是刻意的：
+   *   · 不新增候选的来源判断 —— 向量只在**已有**向量里找（库里没有的就找不到，这是"通道"不是"魔法"）；
+   *   · 维度不符的跳过（换过模型时库里会同时存在两种维度，混算余弦是纯粹的错误）；
+   *   · 只在 trace 上标 `via`，不改 `finalScore` —— 分数是结构通道的语言，混进来会让"为什么排第一"说不清。
+   *
+   * 幂等：同一个 result + 同一个向量，跑两次结果相同（rrf 用名次，不用分）。
+   */
+  fuseVectors(
+    result: KBQueryResultWithFallback,
+    queryVector: Float32Array | number[],
+    topK = 20,
+  ): KBQueryResultWithFallback {
+    const q = queryVector instanceof Float32Array ? queryVector : Float32Array.from(queryVector);
+    if (!q.length) return result;
+
+    const scored: Array<{ id: string; sim: number }> = [];
+    for (const v of this.store.listVectors()) {
+      if (!sameDimension(v.vec, q)) continue;
+      const sim = cosine(v.vec, q);
+      if (Number.isFinite(sim)) scored.push({ id: v.id, sim });
+    }
+    if (!scored.length) return result;
+    scored.sort((a, b) => b.sim - a.sim);
+
+    /* 名次表：结构通道已有顺序 + 向量通道顺序。RRF 只看名次，天然抹平两条通道的分数量纲差异。 */
+    const structural = result.nodes.map((n) => n.id);
+    const vectorIds = scored.slice(0, topK).map((s) => s.id);
+    /*
+     * 向量通道只给 0.5 的权重：它补的是"换个说法也能找到"，不该压过结构共振。
+     * 这个数不是拍的 —— 上一轮探针实测：只加向量会让"结构强相关但用词不同"的条目掉出前 5。
+     */
+    const fusedHits = rrfFuse([
+      { ids: structural, channel: 'structural' },
+      { ids: vectorIds, channel: 'vector', weight: 0.5 },
+    ]);
+    const fused = fusedHits.map((h) => h.id);
+    const byId = new Map(result.nodes.map((n) => [n.id, n]));
+    const traceById = new Map(result.traces.map((t) => [t.nodeId, t]));
+
+    const nodes: typeof result.nodes = [];
+    const traces: typeof result.traces = [];
+    for (const id of fused) {
+      const n = byId.get(id);
+      if (!n) continue;
+      nodes.push(n);
+      const t = traceById.get(id);
+      if (t) {
+        const inVector = vectorIds.includes(id);
+        traces.push({
+          ...t,
+          /* 只在真的被向量通道命中时标：不给所有结果加一句"可能也相关"。 */
+          ...(inVector ? { via: ['structural', 'vector'] as string[] } : {}),
+        });
+      }
+    }
+    return { ...result, nodes, traces };
   }
 
   query(
