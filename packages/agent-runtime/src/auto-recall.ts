@@ -13,6 +13,8 @@
  *  · **不确定就闭嘴**：问候、太短的话、查不到、分数低于地板 —— 一个字节都不加。
  */
 
+import { localEmbed } from '@she/kb';
+
 /** 最多几条。再多的边际价值很低，而每一条都在每一轮里重复付 token。 */
 export const AUTO_RECALL_LIMIT = 5;
 /** 整块的字符上限（含抬头）。 */
@@ -21,6 +23,18 @@ export const AUTO_RECALL_MAX_CHARS = 1200;
 const MIN_QUERY_CHARS = 12;
 /** 低于这个分数的命中不算"可能相关"。 */
 const SCORE_FLOOR = 0.3;
+
+/**
+ * 本地向量是否启用：只认 SHE_KB_EMBEDDINGS=local（默认关，关掉时一次都不算）。
+ *
+ * 为什么自动召回能用向量而不用把请求构造改成 async：本地词元向量是**同步纯 CPU** 的。
+ * 远程 embedding 需要网络往返，那条路才必须异步（会动前缀缓存，另一件事）。
+ */
+function localVectorsEnabled(): boolean {
+  const v = String(process.env.SHE_KB_EMBEDDINGS ?? '').trim().toLowerCase();
+  return v === 'local';
+}
+
 /** 每条正文的摘要长度。 */
 const SNIPPET_CHARS = 160;
 
@@ -62,6 +76,25 @@ export function renderAutoRecall(source: RecallSource, text: string, maxChars = 
     r = source.query(text);
   } catch {
     return '';
+  }
+  /*
+   * 向量细化（只在 SHE_KB_EMBEDDINGS=local 时）：
+   * 结构通道负责"召回"，向量负责"在候选里重排" —— 组结构先筛、向量再细排。
+   * 任何一个环节不可用（没装 localEmbed / 库里没有向量 / 抛错）都退回结构结果。
+   */
+  if (localVectorsEnabled()) {
+    try {
+      const embed = localEmbed;
+      const fused = (source as unknown as {
+        fuseVectors?: (res: typeof r, vec: Float32Array) => typeof r;
+      }).fuseVectors;
+      if (embed && fused) {
+        const vec = embed(text);
+        if (vec.length) r = fused.call(source, r, vec);
+      }
+    } catch {
+      /* 锦上添花：细化失败就按结构通道的结果走，不能让整轮召回失败 */
+    }
   }
   const lines: string[] = [];
   const nodes = r?.nodes ?? [];
