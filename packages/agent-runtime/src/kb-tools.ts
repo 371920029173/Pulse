@@ -294,6 +294,27 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
       const shown = Math.min(limit, result.nodes.length);
       const omitted = result.nodes.length - shown;
 
+      /*
+       * 来源标签：让模型看见"这条是谁找到的"，而不是由我替它决定谁更重要。
+       * 结构通道 = 超图激活 + 词法；向量 = 词元余弦（弱，所以把值一起给出来）。
+       */
+      /*
+       * **没有任何向量命中时，一条标签都不打** —— 关掉向量的环境里输出必须与以前逐字节相同。
+       * 这是本仓库对"开关关掉就是没改"的一贯要求，不是为了让测试过。
+       */
+      const anyVector = result.traces.some((t) => (t as { via?: string[] }).via?.includes('vector'));
+      const sourceTag = (nodeId: string): string => {
+        if (!anyVector) return '';
+        const t = result.traces.find((x) => x.nodeId === nodeId) as { via?: string[] } | undefined;
+        const via = t?.via ?? [];
+        if (via.includes('vector') && via.includes('structural')) return '[结构+向量] ';
+        if (via.includes('vector')) {
+          const v = (result as unknown as { vectorSims?: Record<string, number> }).vectorSims?.[nodeId];
+          return typeof v === 'number' ? '[向量 ' + v.toFixed(2) + '] ' : '[向量] ';
+        }
+        return '[结构] ';
+      };
+
       const lines: string[] = [];
       lines.push(`Found ${result.nodes.length} nodes across ${result.groupsVisited.length} groups (${result.queryTimeMs.toFixed(1)}ms, ${result.totalNodesScanned} scanned)${omitted > 0 ? `，列出前 ${shown} 条` : ''}`);
       /*
@@ -301,7 +322,10 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
        * 没有它，模型会把三周前的"当前配置是 X"当成现在还是 X。
        */
       if (result.nodes.length > 0) {
-        lines.push('注意：库里的条目是**当时的观察**，不是现在的事实。带日期较久的（尤其 fact / 关于配置、路径、端口、行为）要以仓库现状为准；冲突就用 kb_edit 原地更正，或 kb_retire 退役并写 reason。');
+        if (result.traces.some((t) => (t as { via?: string[] }).via?.includes('vector'))) {
+        lines.push('标签含义：[结构]=超图激活+词法召回；[向量 x.xx]=只在向量通道命中（值越小越不可信）；[结构+向量]=两条都命中。向量只看字面词元，同义改写它抓不住 —— 拿不准就 kb_query 换词再查。');
+      }
+      lines.push('注意：库里的条目是**当时的观察**，不是现在的事实。带日期较久的（尤其 fact / 关于配置、路径、端口、行为）要以仓库现状为准；冲突就用 kb_edit 原地更正，或 kb_retire 退役并写 reason。');
       }
       lines.push('');
 
@@ -330,7 +354,7 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
         const review = reviewOfMeta(node);
         const reviewTag = reviewLabel(node);
         const age = review.state === 'not_applicable' ? '' : ageLabel(node);
-        lines.push(`[${i + 1}] ${node.title} (${node.kind}) score=${score}${version > 1 ? ` v${version}` : ''}${retired ? ' [已退役]' : ''}${age ? ` · ${age}` : ''} · ${reviewTag}`);
+        lines.push(`[${i + 1}] ${sourceTag(node.id)}${node.title} (${node.kind}) score=${score}${version > 1 ? ` v${version}` : ''}${retired ? ' [已退役]' : ''}${age ? ` · ${age}` : ''} · ${reviewTag}`);
         if (trace?.groupPath.length) {
           lines.push(`    group: ${trace.groupPath.join(' | ')}`);
         }
