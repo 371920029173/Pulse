@@ -108,7 +108,8 @@ export function renderAutoRecall(source: RecallSource, text: string, maxChars = 
     const group = (t?.groupPath ?? [])[0] ?? '';
     /* 只被向量通道命中时标一个词；两条都命中不标（那是强信号，不需要提示）。 */
     const via = (t as { via?: string[] } | undefined)?.via ?? [];
-    const viaTag = via.includes('vector') && !via.includes('structural') ? '（向量命中，字面相近）' : '';    lines.push(`- ${viaTag}${group ? `[${group}] ` : ''}${sniff(n.content, SNIPPET_CHARS)} [Node: ${n.id}]`);
+    const viaTag = via.includes('vector') && !via.includes('structural') ? '（向量命中，字面相近）' : '';
+    lines.push(`- ${viaTag}${group ? `[${group}] ` : ''}${sniff(n.title, 90)}（score ${score.toFixed(2)}）：${sniff(n.content, SNIPPET_CHARS)} [Node: ${n.id}]`);
   }
   if (!lines.length) return card ? `【知识库目录】\n${card}` : '';
   const head = '【自动召回】知识库里可能相关的既有条目（结构共振排序，未必对——与你无关就当没看见）：';

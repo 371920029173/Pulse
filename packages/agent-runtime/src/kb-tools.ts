@@ -325,6 +325,27 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
         if (result.traces.some((t) => (t as { via?: string[] }).via?.includes('vector'))) {
         lines.push('标签含义：[结构]=超图激活+词法召回；[向量 x.xx]=只在向量通道命中（值越小越不可信）；[结构+向量]=两条都命中。向量只看字面词元，同义改写它抓不住 —— 拿不准就 kb_query 换词再查。');
       }
+      /*
+       * 命中全部是「未复核 + 超过 14 天」时，把这句顶到最前面。
+       *
+       * 提示词里已有复核规则，但那是建议：违反它没有后果，于是模型照旧拿两个月前的 fact 当现状。
+       * 这里让这件事成为这一屏最刺眼的一行，并点名接下来该做什么。
+       */
+      const staleAll = (() => {
+        const nodes = result.nodes;
+        if (!nodes.length) return false;
+        return nodes.every((n) => {
+          const t = n.updatedAt ?? n.createdAt ?? 0;
+          const old = t > 0 ? Date.now() - t > 14 * 864e5 : true;
+          const st = (n as { reviewState?: string }).reviewState;
+          return old && (st === undefined || st === 'unverified');
+        });
+      })();
+      if (staleAll) {
+        lines.push('⚠ 这次命中的 ' + result.nodes.length + ' 条**全部未复核且超过 14 天**：它们是当时的观察，不是现在的现状。'
+          + '动手前先用 grep / fs_read 对代码核一遍；核对完用 kb_review 标 confirmed（还成立）或 refuted（并写 note 说明现在是什么）。'
+          + '不要拿它们直接当"现在的配置 / 路径 / 行为"用。');
+      }
       lines.push('注意：库里的条目是**当时的观察**，不是现在的事实。带日期较久的（尤其 fact / 关于配置、路径、端口、行为）要以仓库现状为准；冲突就用 kb_edit 原地更正，或 kb_retire 退役并写 reason。');
       }
       lines.push('');
