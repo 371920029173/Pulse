@@ -537,26 +537,6 @@ export function getSystemPrompt(
 - **拿回摘要之后**：结论由你复核再落库/使用（它的知识库是副本或只读，节点没有来源标记）；
   摘要太糊要么让它重做，要么自己再看一眼原始证据。
 `;
-  /*
-   * 设计文档索引（2026-12-06）。
-   *
-   * 为什么必须有：docs/ 下 19 篇文档写的是"为什么这样设计"，但系统提示词从来没提过 docs/，
-   * 模型不知道它们存在，就只能对着代码猜意图 —— 用户原话「那我写设计干什么？」。
-   * 这份索引是手写的：新增文档要加进来，否则等于没写。
-   */
-  const DOCS_SECTION = [
-    '## 设计文档（先读，别从代码反推设计）',
-    '仓库里有 19 篇设计文档（docs/）。它们是**设计意图的唯一权威**：为什么这样做、当初否掉了什么、边界在哪。',
-    '代码只回答"是什么"，文档回答"为什么"；两者冲突时按文档 + 代码实测一起判断，并在回答里把冲突点说出来。',
-    '- 遇到「为什么这样设计 / 该不该这样扩展 / 这块的契约是什么」这类问题，**先 read 或 grep docs/ 里对应的文档**，',
-    '  不要对着代码猜意图 —— 猜出来的设计十有八九只是"代码恰好长这样"。',
-    '- 索引（新增文档要加进这里）：',
-    '  agent-loop-lessons（代理循环踩过的坑）· context-and-caching（上下文与提示缓存）· custom-stylesheet（自定义样式）·',
-    '  dependencies（依赖政策）· feishu-remote（飞书遥控）· fonts（字体）· group-mode（群模式）·',
-    '  isolation-hardening-plan（隔离加固）· openai-api（对外 OpenAI 兼容层）· packaging-win（Windows 打包）·',
-    '  plugins（插件）· project-map-manual / project-map-schema（项目地图）· recall-2.0 / V2-RECALL-PLAN（召回）·',
-    '  retrieval（检索）· s-tier-backlog（待办）· session-store（会话存储）· testing（测试与门禁）',
-  ].join('\n');
   const kbBlock = `## 组结构知识库（始终自动，无需用户引导）
 组结构知识库是默认记忆，**与自动化开关无关，永远自动${kbReadOnly ? '读取' : '读写'}**：
 - 回答任何关于本项目 / 代码 / 历史决定 / 环境的问题前，先 \`kb_query\`（打招呼、闲聊、纯写作不用查）。
@@ -813,7 +793,6 @@ maintenance, which is how memories end up orphaned. The file is also held open b
 
 ${automationBlock}
 ${subagent ? '' : delegationBlock}
-${DOCS_SECTION}
 ${kbBlock}
 ## Core Rules
 ${greetingRule}

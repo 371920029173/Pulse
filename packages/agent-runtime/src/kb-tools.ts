@@ -1,4 +1,7 @@
 import type { ToolDefinition, EdgeKind, KBQueryResult, MemoryNode } from '@she/shared';
+import { statSync } from 'node:fs';
+import { checkAnchorsText, listDocsText } from './kb-anchor-tools.js';
+import { join } from 'node:path';
 import { proposeRecallWhen } from './kb-recall-propose.js';
 import type { GroupKBEngine, KBMemoryPatch, KBReviseResult, KBRetirement, KBQueryResultWithFallback } from '@she/kb';
 import { KB_RETIRED_KEY, KB_VERSION_KEY, embeddingConfigFromEnv, embedTexts, localEmbed } from '@she/kb';
@@ -170,6 +173,27 @@ export function ageLabel(node: { updatedAt?: number; createdAt?: number }): stri
   return `${days} 天前 · **未复核**`;
 }
 
+
+/**
+ * 把「这条事实描述哪些文件」变成锚点（大小 + 修改时间）。
+ *
+ * 选择 size+mtime 而不是内容哈希：这个库里有 300+ 条事实、每条可能挂十几个文件，
+ * 逐条哈希太贵；而"文件被改过"用大小+时间判断已经够用（锚点里留了 sha 字段给将来）。
+ * 相对路径按工作区根解析，绝对路径原样用；文件不在就记一条 changed 不了的锚点（扫描时会报存疑）。
+ */
+function anchorsFrom(files: string[], root: string): Array<{ path: string; size?: number; mtime?: number }> {
+  const out: Array<{ path: string; size?: number; mtime?: number }> = [];
+  for (const f of files) {
+    const abs = /^([a-zA-Z]:|\/)/.test(f) ? f : join(root, f);
+    try {
+      const st = statSync(abs);
+      out.push({ path: abs, size: st.size, mtime: Math.round(st.mtimeMs) });
+    } catch {
+      out.push({ path: abs });
+    }
+  }
+  return out;
+}
 export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBToolSet {
   const toolMap = new Map<string, { def: ToolDefinition; fn: (args: Record<string, unknown>) => Promise<string> }>();
 
@@ -222,6 +246,23 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
       return ['补算完成：新写入 ' + report.written + ' 条，已有 ' + report.skipped + ' 条，待补 ' + report.total + ' 条，失败 ' + report.failed + ' 条，用时 ' + report.ms + ' ms。',
         report.failed > 0 ? '有失败批次：重复调用即可续上（只补缺的）。' : '全部补齐。'].join('\n');
     },
+  );
+  reg(
+    {
+      name: 'kb_check_anchors',
+      description: 'Scan the KB for facts whose anchored files have changed and mark them suspect. A fact written with files: [...] records each file size and mtime; when one changes the fact is no longer current until re-checked. Run after a code change, then re-verify the ones that matter (kb_review) or fix them (kb_edit).',
+      parameters: { type: 'object', properties: {} },
+    },
+    async () => checkAnchorsText(engine),
+  );
+
+  reg(
+    {
+      name: 'docs_list',
+      description: 'List the design documents under docs/ — why the code is the way it is. Read the relevant one before answering a design question or deciding how to extend something; do not infer design intent from code alone.',
+      parameters: { type: 'object', properties: {} },
+    },
+    async () => listDocsText(String(process.env.SHE_WORKSPACE ?? '') || process.cwd()),
   );
   reg(
     {
@@ -375,7 +416,8 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
         const review = reviewOfMeta(node);
         const reviewTag = reviewLabel(node);
         const age = review.state === 'not_applicable' ? '' : ageLabel(node);
-        lines.push(`[${i + 1}] ${sourceTag(node.id)}${node.title} (${node.kind}) score=${score}${version > 1 ? ` v${version}` : ''}${retired ? ' [已退役]' : ''}${age ? ` · ${age}` : ''} · ${reviewTag}`);
+    const suspectMark = (node.metadata as Record<string, unknown> | undefined)?.suspect ? '[存疑·文件已改] ' : '';
+        lines.push(`[${i + 1}] ${suspectMark}${sourceTag(node.id)}${node.title} (${node.kind}) score=${score}${version > 1 ? ` v${version}` : ''}${retired ? ' [已退役]' : ''}${age ? ` · ${age}` : ''} · ${reviewTag}`);
         if (trace?.groupPath.length) {
           lines.push(`    group: ${trace.groupPath.join(' | ')}`);
         }
@@ -599,9 +641,16 @@ function suggestCrossGroupNeighbour(
 
       // Maintained write: keeps the target group from growing unbounded.
       const recallWhen = typeof args.recallWhen === 'string' ? args.recallWhen.trim() : '';
+      /*
+       * 锚点：这条事实描述了哪些文件。files 变了就标记存疑（kb_check_anchors 扫，kb_query 显示）。
+       */
+      const root = String(process.env.SHE_WORKSPACE ?? '') || process.cwd();
+      const anchors = Array.isArray(args.files)
+        ? anchorsFrom((args.files as unknown[]).map(String), root)
+        : [];
       const mem = engine.addMemoryMaintained(
         group.id, nodeKind, title, content,
-        recallWhen ? { recallWhen } : { noRecallWhen: true },
+        { ...(recallWhen ? { recallWhen } : { noRecallWhen: true }), ...(anchors.length ? { anchors } : {}) },
       );
       const alongside = sameTitle.length > 0
         ? `（同组已有同题有效节点 ${sameTitle.map((m) => m.id).join(', ')}，按 onExisting="add" 并存）`

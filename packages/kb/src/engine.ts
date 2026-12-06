@@ -1755,6 +1755,48 @@ export class GroupKBEngine {
     descend(ROOT, [], 0);
     return { groups: [...new Set(leaves)], visited, paths };
   }
+  /**
+   * 锚点检查：事实写下来时记着它描述的文件（大小 + 修改时间）；文件变了，这条事实就**存疑**。
+   *
+   * 为什么必须有：模型拿着三个月前的 fact 当现状，是这套库里最贵的错误（用户原话「老是看旧纪录」）。
+   * 提示词里的复核规则是建议，违反它没有后果；这里把"文件已改"变成节点上的一个**状态**，
+   * 检索时看得见，kb_check_anchors 能一次扫全库。
+   *
+   * 不清空 confirmed：文件变了不等于结论错了，只说明它需要**重新核对**。核对完调 kb_review 标
+   * confirmed 时会把 suspect 清掉（见 reviewMemory）。
+   */
+  checkAnchors(): { scanned: number; suspect: Array<{ id: string; title: string; changed: string[] }> } {
+    const suspect: Array<{ id: string; title: string; changed: string[] }> = [];
+    let scanned = 0;
+    for (const g of this.store.getAllGroups()) {
+      for (const mem of this.store.getMemoriesByGroup(g.id)) {
+        const anchors = (mem.metadata as Record<string, unknown> | undefined)?.anchors as
+          | Array<{ path: string; size?: number; mtime?: number }>
+          | undefined;
+        if (!Array.isArray(anchors) || anchors.length === 0) continue;
+        scanned += 1;
+        const changed: string[] = [];
+        for (const a of anchors) {
+          try {
+            const st = statSync(a.path);
+            if ((typeof a.size === "number" && st.size !== a.size)
+              || (typeof a.mtime === "number" && Math.abs(st.mtimeMs - a.mtime) > 1000)) {
+              changed.push(a.path);
+            }
+          } catch {
+            changed.push(a.path); /* 文件不在了也算变了 */
+          }
+        }
+        if (changed.length) {
+          suspect.push({ id: mem.id, title: mem.title, changed });
+          this.store.updateMemory(mem.id, {
+            metadata: { ...(mem.metadata ?? {}), suspect: { at: Date.now(), changed } },
+          });
+        }
+      }
+    }
+    return { scanned, suspect };
+  }
   /** 已有向量 / 待补向量 / 总记忆数 —— 给 kb_backfill 的 dryRun 与报告用。 */
   vectorStats(): { withVector: number; missing: number; total: number } {
     const have = new Set(this.store.listVectors().map((v) => v.id));
