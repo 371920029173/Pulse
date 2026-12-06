@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, basename, extname } from 'node:path';
 import type {
   Group,
@@ -1796,6 +1796,48 @@ export class GroupKBEngine {
       }
     }
     return { scanned, suspect };
+  }
+  /**
+   * 从事实正文里的文件路径回填锚点（可重复执行，只补没有锚点的节点）。
+   *
+   * 只认真实存在的文件：不存在的路径一旦写进锚点，第一次扫描就会把所有这类节点标成存疑，
+   * 噪声会把真正的信号淹掉（这是这套库里最容易犯的错）。
+   */
+  backfillAnchors(root: string, opts?: { maxPerNode?: number; dryRun?: boolean }): {
+    nodes: number; anchored: number; anchors: number; skipped: number;
+  } {
+    const max = Math.max(1, opts?.maxPerNode ?? 8);
+    const re = /[A-Za-z0-9_@\-./\\]+\.(?:ts|tsx|js|mjs|cjs|json|md|ps1|css)\b/g;
+    let nodes = 0; let anchored = 0; let anchors = 0; let skipped = 0;
+    for (const g of this.store.getAllGroups()) {
+      for (const mem of this.store.getMemoriesByGroup(g.id)) {
+        const meta = (mem.metadata ?? {}) as Record<string, unknown>;
+        if (Array.isArray(meta.anchors) && meta.anchors.length) { skipped += 1; continue; }
+        nodes += 1;
+        const text = (mem.title ?? "") + "\n" + (mem.content ?? "");
+        const found: Array<{ path: string; size?: number; mtime?: number }> = [];
+        const seen = new Set<string>();
+        for (const m of text.match(re) ?? []) {
+          const rel = m.replace(/^[./\\]+/, "");
+          if (seen.has(rel)) continue;
+          seen.add(rel);
+          const abs = root.replace(/[\\/]+$/, "") + "/" + rel;
+          if (!existsSync(abs)) continue;
+          try {
+            const st = statSync(abs);
+            if (!st.isFile()) continue;
+            found.push({ path: abs, size: st.size, mtime: Math.round(st.mtimeMs) });
+          } catch { /* 读不到统计信息就跳过这个文件 */ }
+          if (found.length >= max) break;
+        }
+        if (!found.length) continue;
+        anchored += 1; anchors += found.length;
+        if (!opts?.dryRun) {
+          this.store.updateMemory(mem.id, { metadata: { ...meta, anchors: found } });
+        }
+      }
+    }
+    return { nodes, anchored, anchors, skipped };
   }
   /** 已有向量 / 待补向量 / 总记忆数 —— 给 kb_backfill 的 dryRun 与报告用。 */
   vectorStats(): { withVector: number; missing: number; total: number } {
