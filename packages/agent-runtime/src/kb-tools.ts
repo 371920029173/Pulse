@@ -116,6 +116,8 @@ function describeChange(r: KBReviseResult): string {
 }
 
 export interface KBToolOptions {
+  /** 会话级独立库：kb_query 先查它，kb_upsert 默认写它；不传就只有全局库。 */
+  sessionEngine?: GroupKBEngine;
   /**
    * Called with the full structured result whenever `kb_query` runs, so the UI
    * can render the activation trace. Previously the UI only ever saw the tool
@@ -314,14 +316,24 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
        * 向量第三通道（默认关）：开关与 key 都不在时 embedQueryVector() 立刻返回 null，
        * 于是 result 与以前**逐字节相同** —— 这是"off 就是零影响"的落点。
        */
-      const base = engine.query(query, includeRetired ? { budget, includeRetired } : { budget });
+      /*
+       * 先查会话库：它是这个 chat 自己的记忆。会话库里有东西就用它，不再混全局 ——
+       * 混在一起会让两个库的弱命中互相污染（串味），而"一个 chat 一个库"要的正是隔离。
+       */
+      const session = opts?.sessionEngine;
+      const scoped = session
+        ? session.query(query, includeRetired ? { budget, includeRetired } : { budget })
+        : null;
+      const pick = scoped && scoped.nodes.length ? scoped : null;
+      const base = pick ?? engine.query(query, includeRetired ? { budget, includeRetired } : { budget });
+      const activeEngine = pick ? session! : engine;
       const qvec = await embedQueryVector(query);
       /*
        * 重排：用候选集内的词信息量压掉"到处都是"的词。实测（scripts/recall-eval3.mjs）：
        * 融合后 95.6% → 重排后 100%（1000 条语料 / 500 题 / recall@5），para 与 noisy 都到 100%。
        * 放在融合之后、渲染之前 —— 只改顺序，不改候选集合，所以不会让"本来能找到的"找不到。
        */
-      const fused = qvec ? engine.fuseVectors(base, qvec) : base;
+      const fused = qvec ? activeEngine.fuseVectors(base, qvec) : base;
       /* 测试里的 stub engine 没有这个方法；守卫与 fuseVectors 那处同款。 */
       const rerank = (engine as { rerankByLocalIdf?: (q: string, r: typeof fused) => typeof fused }).rerankByLocalIdf;
       const result = typeof rerank === 'function' ? rerank.call(engine, query, fused) : fused;
@@ -576,6 +588,14 @@ function suggestCrossGroupNeighbour(
               + '"add" stores a second node alongside it.',
           },
         },
+        scope: {
+          type: 'string',
+          enum: ['session', 'global'],
+          description: 'Where this memory lives. Default session: it belongs to this chat and only this chat sees it'
+            + ' (each session has its own database). Pass global when the knowledge must be visible from every chat —'
+            + ' decisions, conventions, environment facts. Cross-session text does NOT leak either way by retrieval: link explicitly with kb_link.',
+        },
+
         recallWhen: {
           type: 'string',
           description: 'What future context should recall this memory — a sentence someone can judge, '
@@ -656,7 +676,9 @@ function suggestCrossGroupNeighbour(
       const anchors = Array.isArray(args.files)
         ? anchorsFrom((args.files as unknown[]).map(String), root)
         : [];
-      const mem = engine.addMemoryMaintained(
+      /* scope:"global" 才写全局；默认写会话库（会话自己的记忆不该污染全局）。 */
+      const writeEngine = args.scope === 'global' || !opts?.sessionEngine ? engine : opts.sessionEngine;
+      const mem = writeEngine.addMemoryMaintained(
         group.id, nodeKind, title, content,
         { ...(recallWhen ? { recallWhen } : { noRecallWhen: true }), ...(anchors.length ? { anchors } : {}) },
       );

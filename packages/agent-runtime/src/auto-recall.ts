@@ -91,6 +91,14 @@ export function renderAutoRecall(source: RecallSource, text: string, maxChars = 
       if (embed && fused) {
         const vec = embed(text);
         if (vec.length) r = fused.call(source, r, vec);
+        /*
+         * 再重排一次：kb_query 已经接了，召回块也必须接 —— 否则"测出来的提升"只在一个入口生效。
+         * 守卫写法同 fuseVectors：老引擎/测试桩没有这个方法就按原顺序走。
+         */
+        const rerank = (source as unknown as {
+          rerankByLocalIdf?: (q: string, res: typeof r) => typeof r;
+        }).rerankByLocalIdf;
+        if (rerank) r = rerank.call(source, text, r);
       }
     } catch {
       /* 锦上添花：细化失败就按结构通道的结果走，不能让整轮召回失败 */
