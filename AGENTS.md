@@ -153,7 +153,7 @@ visible symptom. See `docs/context-and-caching.md` for the measurements.
 | React UI | `packages/ui/src` |
 | Electron shell | `packages/desktop` |
 | MCP 文档服务 | `scripts/mcp-md-server.mjs`（把 docs/ 暴露成 MCP 资源） |
-| 召回/评测脚本 | `scripts/recall-eval.mjs`、`recall-eval3.mjs`（多通道对照）、`recall-falsify.mjs`（证伪：加干扰项） |
+| 召回/评测脚本 | `scripts/recall-eval.mjs`、`recall-eval3.mjs`（多通道对照）、`recall-falsify.mjs`（证伪：加干扰项） `recall-eval-real5.mjs`（真实对话语料：token 题 / 短语题）、`recall-diag*.mjs`（分量诊断） `recall-eval-real3.mjs`（分块对照）、`recall-eval-real4.mjs`（查询形态对照）、`recall-diag-bm25.mjs` / `recall-diag-final.mjs`（BM25 与分词诊断） |
 | Evaluators | `evals/` |
 | Regression check scripts | `scripts/` |
 
