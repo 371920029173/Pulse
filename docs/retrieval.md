@@ -66,7 +66,13 @@ Top-1 命中    hybrid 100% (53/53)   bm25 64% (34/53)   bm25+rerank 64% (34/53)
 完整限制清单见 [`evals/retrieval/README.md`](../evals/retrieval/README.md)。
 [`evals/retrieval/README.md`](../evals/retrieval/README.md)。
 
-## 为什么不做向量
+## 为什么不做向量（2026-12-06 更正：改为"为什么向量不是主通道"）
+
+> 这一节原本的结论是"不做向量"。它成立的前提有两条：**检索必须可解释**，以及**当前 provider 没有
+> `/embeddings` 端点**。第二条在 2026-11 之后变了——不是 provider 变了，而是我们加了**本地字符
+> bigram 向量**（`SHE_KB_EMBEDDINGS=local`），不需要网络、不需要模型、不需要新依赖。
+>
+> 所以现在的立场是：**向量存在，但错的那条路要避开，对的那条要留下。**
 
 这是**刻意的设计选择，不是待办事项**。理由与代价都写在 [architecture.md](../architecture.md)：
 向量检索把记忆变成不可解释的浮点向量，而组结构记忆的全部价值在于能说清"为什么命中"。
