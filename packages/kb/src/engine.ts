@@ -1914,6 +1914,52 @@ export class GroupKBEngine {
   }
 
   /**
+   * 候选集内 IDF 重排：压掉"到处都是"的词，抬出"只有它匹配"的词。
+   *
+   * 只在前 topN（默认 20）上重排，理由：再往后的条目本来也进不了前 5，重排它们只是浪费。
+   * 混合比例 0.5/0.5 是刻意的——纯覆盖会忽略结构共振的名次，纯名次又回到被噪声摊薄的老路。
+   */
+  rerankByLocalIdf(queryText: string, result: KBQueryResultWithFallback, topN = 20): KBQueryResultWithFallback {
+    const nodes = result.nodes.slice(0, topN);
+    if (nodes.length < 2) return result;
+    const qTerms = [...new Set(tokenize(queryText))];
+    if (!qTerms.length) return result;
+
+    /* 候选正文：标题权重更高（标题通常就是这条记忆的主语）。 */
+    const docs = nodes.map((n) => ((n.title ?? "") + " " + (n.title ?? "") + " " + (n.content ?? "")).toLowerCase());
+    const df = new Map<string, number>();
+    for (const t of qTerms) {
+      const plain = t;
+      let n = 0;
+      for (const d of docs) if (d.includes(plain)) n += 1;
+      df.set(t, n);
+    }
+    const N = docs.length;
+    const idf = new Map<string, number>();
+    let totalIdf = 0;
+    for (const [t, n] of df) {
+      const w = Math.log((N + 1) / (n + 0.5));
+      idf.set(t, Math.max(0, w));
+      totalIdf += Math.max(0, w);
+    }
+    if (totalIdf <= 0) return result;
+
+    const scored = nodes.map((n, rank) => {
+      const d = docs[rank];
+      let got = 0;
+      for (const t of qTerms) {
+        const plain = t;
+        if (d.includes(plain)) got += idf.get(t) ?? 0;
+      }
+      const cover = got / totalIdf;
+      const rankScore = 1 - rank / Math.max(1, nodes.length);
+      return { n, rank, score: 0.5 * cover + 0.5 * rankScore };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    const rest = result.nodes.slice(topN);
+    return { ...result, nodes: [...scored.map((x) => x.n), ...rest] };
+  }
+  /**
    * 查询分解检索（兜底版）：整句先检索；**只有当它拿不出 3 条**时，才用小句的结果补在后面。
    *
    * 为什么不融合：实测过（scripts/recall-eval3.mjs，2026-12-06）—— RRF 融合会把

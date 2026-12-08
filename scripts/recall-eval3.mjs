@@ -83,6 +83,11 @@ const run = (name, pick) => {
 
 run('结构通道        ', (q) => engine.query(q).nodes.map((n) => n.id));
 
+run('结构+向量+重排 ', (q) => {
+  const base = engine.query(q);
+  const fused = engine.fuseVectors(base, localEmbed(q));
+  return engine.rerankByLocalIdf(q, fused).nodes.map((n) => n.id);
+});
 run('结构+本地向量   ', (q) => {
   const base = engine.query(q);
   const fused = engine.fuseVectors(base, localEmbed(q));
