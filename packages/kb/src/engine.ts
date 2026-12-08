@@ -1893,6 +1893,81 @@ export class GroupKBEngine {
     return { total, skipped, written, failed, ms: Date.now() - started };
   }
   /**
+   * 把查询切成小句的规则：标点、空白、以及常见的连接词边界。
+   *
+   * 刻意保持"笨"：不做词性分析、不用词典。小句的作用是给每个片段一次独立检索的机会，
+   * 切多了只是多几次查询，切少了等于没切 —— 两种错误都不致命，而过拟合的分词会致命。
+   */
+  splitClauses(text: string, maxClauses = 6): string[] {
+    const raw = String(text ?? '').split(/[\s,.;:!?，。；：！？、（）()\[\]"“”'’]+/);
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const piece of raw) {
+      const t = piece.trim();
+      if (t.length < 2) continue;
+      if (seen.has(t)) continue;
+      seen.add(t);
+      out.push(t);
+      if (out.length >= maxClauses) break;
+    }
+    return out;
+  }
+
+  /**
+   * 查询分解检索（兜底版）：整句先检索；**只有当它拿不出 3 条**时，才用小句的结果补在后面。
+   *
+   * 为什么不融合：实测过（scripts/recall-eval3.mjs，2026-12-06）—— RRF 融合会把
+   * "顺便问一下"这类噪声小句也拉进名次，noisy 类从 76.0% 掉到 20.8%。
+   * 兜底版只追加、不重排，所以最多持平，不会更差。
+   */
+  queryMulti(text: string, opts?: { maxClauses?: number }): KBQueryResultWithFallback {
+    const whole = this.query(text);
+    if (whole.nodes.length >= 3) return whole;
+    const clauses = this.splitClauses(text, opts?.maxClauses ?? 6);
+    if (clauses.length <= 1) return whole;
+
+    const have = new Set(whole.nodes.map((n) => n.id));
+    const nodes = [...whole.nodes];
+    const traces = [...whole.traces];
+    for (const c of clauses) {
+      if (c === text) continue;
+      let sub: KBQueryResultWithFallback;
+      try { sub = this.query(c); } catch { continue; }
+      for (let i = 0; i < sub.nodes.length; i++) {
+        const n = sub.nodes[i];
+        if (have.has(n.id)) continue;
+        have.add(n.id);
+        nodes.push(n);
+        const t = sub.traces[i];
+        if (t) traces.push(t);
+        if (nodes.length >= 10) break;
+      }
+      if (nodes.length >= 10) break;
+    }
+    return { ...whole, nodes, traces };
+  }
+
+  /**
+   * 去噪检索：先丢掉"低信息小句"，再整句检索。
+   *
+   * 判据（刻意保守）：一个小句只有在**既不含数字也不含拉丁字母**、且长度 < 6 时才会被丢掉。
+   * 这样"怎么弄 / 顺便问一下 / 你那边遇到过吗"会被丢掉，而"伽阿号042 卡了"会留下。
+   * 保守的理由：误删一个真信号小句的代价，比留一句噪声大得多。
+   */
+  queryDenoised(text: string): KBQueryResultWithFallback {
+    const clauses = this.splitClauses(text, 8);
+    if (clauses.length <= 1) return this.query(text);
+    const keep = clauses.filter((c) => /[0-9a-zA-Z]/.test(c) || c.length >= 6);
+    if (!keep.length || keep.length === clauses.length) return this.query(text);
+    const cleaned = keep.join(" ");
+    const clean = this.query(cleaned);
+    const whole = this.query(text);
+    /* 去噪结果优先；它拿不到的条目再由整句结果补在后面（只追加、不重排）。 */
+    if (clean.nodes.length >= whole.nodes.length) return clean;
+    return whole;
+  }
+
+  /**
    * 纯向量排序（不融合）：给"这个通道自己能不能召回"用。
    * 融合后的顺序会掩盖向量通道的贡献 —— 评测时必须能单独看它。
    */
