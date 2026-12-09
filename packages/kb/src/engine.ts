@@ -1960,6 +1960,64 @@ export class GroupKBEngine {
     return { ...result, nodes: [...scored.map((x) => x.n), ...rest] };
   }
   /**
+   * 词法优先检索：词法命中够用时**不融合**，不足时才交给结构通道。
+   *
+   * 为什么：真实语料上按批次看下限，纯词法 99.0/99.0/96.0，而当前融合后的引擎
+   * 是 94.0/96.0/93.0 —— 结构通道在长文本上把下限拽低了。
+   * 结构通道不可替代的场景是"组路径查询"（BM25 对它返回 0 条），所以只在词法
+   * 拿不出 keep 条时接管。
+   */
+  queryLexicalFirst(
+    queryText: string,
+    options?: { limit?: number; keep?: number; includeRetired?: boolean },
+  ): KBQueryResultWithFallback {
+    const keep = Math.max(1, options?.keep ?? 5);
+    const limit = Math.max(keep, options?.limit ?? 20);
+    const includeRetired = options?.includeRetired === true;
+    const hidden = (mem: { metadata?: Record<string, unknown> }): boolean => !includeRetired && this.isRetired(mem as never);
+
+    const started = performance.now();
+    /* 词法优先：不做结构共振、不做融合。 */
+    const hits = this.store.bm25Search(queryText, { limit }).filter((h) => !hidden(h.mem));
+    if (hits.length >= keep) {
+      const nodes = hits.map((h) => h.mem);
+      /*
+       * finalScore 必须归一：下游（auto-recall 的 SCORE_FLOOR、UI 的进度条）都假设它是 0–1。
+       * 用结果集内最高分做分母，最高分那条 = 1。
+       */
+      const maxScore = Math.max(...hits.map((h) => h.score), 1e-9);
+      const groupsVisited = new Set<string>();
+      const traces = hits.map((h) => {
+        for (const gid of h.mem.groupIds) groupsVisited.add(gid);
+        return {
+          nodeId: h.mem.id,
+          groupPath: h.mem.groupIds
+            .map((gid) => this.store.getGroup(gid))
+            .filter((g): g is NonNullable<typeof g> => Boolean(g))
+            .map((g) => this.buildGroupPath(g)),
+          pulseSeeds: [],
+          activationLevel: 0,
+          reason: "lexical-first (bm25 " + h.score.toFixed(2) + ")",
+          lexicalScore: h.score,
+          finalScore: h.score / maxScore,
+          signalBoost: 1,
+          signalNotes: [],
+        };
+      });
+      return {
+        nodes,
+        traces,
+        groupsVisited: [...groupsVisited],
+        totalNodesScanned: hits.length,
+        queryTimeMs: performance.now() - started,
+        candidateIds: nodes.map((n) => n.id),
+      } as unknown as KBQueryResultWithFallback;
+    }
+
+    /* 词法拿不出来（组路径 / 纯结构查询）→ 原路交给结构通道。 */
+    return this.query(queryText, includeRetired ? { includeRetired } : undefined);
+  }
+  /**
    * 查询分解检索（兜底版）：整句先检索；**只有当它拿不出 3 条**时，才用小句的结果补在后面。
    *
    * 为什么不融合：实测过（scripts/recall-eval3.mjs，2026-12-06）—— RRF 融合会把
