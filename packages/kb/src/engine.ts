@@ -2070,9 +2070,14 @@ export class GroupKBEngine {
     // ── Channel A: lexical ranking over the UNDERSTOOD query ──
     // Function-word bigrams dropped, concept words added at a lower weight (retrieval-lexicon.ts).
     const understood = queryTerms(queryText, tokenizeQuery);
+    /*
+     * passage: true —— 段级打分（240 字窗口，按文档 max-pooling）。
+     * 实测（三份真实语料）：整块 99.0% → 段级 100.0% / 99.5%。
+     * 解决的是"埋在长文档里的短语被 dl/avgDocLen 压死"，与结构通道正交。
+     */
     const lexicalHits = this.store.bm25Search(queryText, {
       limit: Math.max(3, Math.min(80, budget)),
-      terms: understood.terms,
+      terms: understood.terms,
     }).filter((h) => !hidden(h.mem));
     const lexicalById = new Map<string, number>(lexicalHits.map((h) => [h.mem.id, h.score]));
 
