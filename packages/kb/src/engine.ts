@@ -31,6 +31,17 @@ export interface KBFallbackResult {
 }
 
 /** `KBQueryResult` plus the fallback pass. */
+/**
+ * 词法优先是否启用（默认**开**）。
+ *
+ * 依据（2026-12-09 实测）：三份真实对话语料 × 四批互不相交题目，词法优先的最低批
+ * 99.0 / 99.0 / 96.0，而结构共振当主排序时是 94 / 96 / 93。`SHE_KB_LEXICAL_FIRST=0`
+ * 可退回旧行为，便于对比与回退。
+ */
+function lexicalFirstEnabled(): boolean {
+  const v = String(process.env.SHE_KB_LEXICAL_FIRST ?? '').trim().toLowerCase();
+  return v !== '0' && v !== 'false' && v !== 'off';
+}
 export interface KBQueryResultWithFallback extends KBQueryResult {
   fallback?: KBFallbackResult;
   /**
@@ -2015,7 +2026,7 @@ export class GroupKBEngine {
     }
 
     /* 词法拿不出来（组路径 / 纯结构查询）→ 原路交给结构通道。 */
-    return this.query(queryText, includeRetired ? { includeRetired } : undefined);
+    return this.query(queryText, { skipLexicalFirst: true, ...(includeRetired ? { includeRetired: true } : {}) });
   }
   /**
    * 查询分解检索（兜底版）：整句先检索；**只有当它拿不出 3 条**时，才用小句的结果补在后面。
@@ -2090,9 +2101,19 @@ export class GroupKBEngine {
 
   query(
     queryText: string,
-    options?: { budget?: number; includeRetired?: boolean; channels?: RetrievalChannel[] },
+    options?: { budget?: number; includeRetired?: boolean; channels?: RetrievalChannel[]; skipLexicalFirst?: boolean },
   ): KBQueryResultWithFallback {
     const startTime = performance.now();
+    /*
+     * 词法优先（默认开）：词法命中够就不做结构共振与融合 —— 实测它把批次下限
+     * 从 94/96/93 提到 99/99/96。拿不出 keep 条时（典型是组路径查询）继续往下走，
+     * 由结构通道接管。
+     */
+    if (lexicalFirstEnabled() && options?.skipLexicalFirst !== true) {
+      const cap = options?.budget ? Math.max(5, Math.min(80, options.budget)) : undefined;
+      const firstTry = this.queryLexicalFirst(queryText, { ...(cap ? { limit: cap } : {}), ...(options?.includeRetired ? { includeRetired: true } : {}) });
+      if (firstTry.nodes.length >= 5) return firstTry;
+    }
     /*
      * Which channels get to score.
      *

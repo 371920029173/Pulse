@@ -411,13 +411,23 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
       }
       lines.push('');
 
+      /*
+       * 展示归一：结构通道的 finalScore 可能 >1（它是加权和），而模型与 UI 都按 0–1 理解。
+       * 除以本页最高分即可，且最高那条恒为 1.000（既有断言依赖这一点）。
+       */
+      const rawScoreOf = (idx: number): number => {
+        const t = result.traces[idx];
+        if (t?.finalScore !== undefined) return t.finalScore;
+        return t?.activationLevel ?? 0;
+      };
+      let maxShownScore = 0;
+      for (let i = 0; i < shown; i++) maxShownScore = Math.max(maxShownScore, rawScoreOf(i));
       let clipped = 0;
       for (let i = 0; i < shown; i++) {
         const node = result.nodes[i];
         const trace = result.traces[i];
-        const score = trace?.finalScore !== undefined
-          ? trace.finalScore.toFixed(3)
-          : trace?.activationLevel.toFixed(3);
+        const rawScore = rawScoreOf(i);
+        const score = (maxShownScore > 0 ? rawScore / maxShownScore : rawScore).toFixed(3);
         const retired = retirementOf(node);
         const version = versionOf(node);
         /*
