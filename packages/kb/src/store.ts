@@ -157,12 +157,24 @@ export function tokenizeQuery(query: string): string[] {
 // the two channels can be fused (hybrid retrieval) instead of relying on
 // substring matching.
 
+/** 段级索引：把长正文切成重叠窗口，让短短语与它所在的段同尺度竞争。 */
+interface PassageIndex {
+  /** token -> [[passageIndex, tf], ...] */
+  postings: Map<string, Array<[number, number]>>;
+  /** passageIndex -> 所属记忆 */
+  owner: string[];
+  len: number[];
+  avgLen: number;
+}
+
 interface LexicalIndex {
   /** token -> (memoryId -> weighted term frequency) */
   postings: Map<string, Map<string, number>>;
   docLen: Map<string, number>;
   avgDocLen: number;
   docCount: number;
+  /** 段级索引（懒建，见 getLexicalIndex） */
+  passage?: PassageIndex;
 }
 
 const BM25_K1 = 1.2;
@@ -905,6 +917,14 @@ export class KBStore {
       content: string;
     }[];
 
+    /* 段：240 字窗口 / 80 字重叠。窗口与重叠是实测选出来的第一组，未扫参。 */
+    const PASSAGE_W = 240;
+    const PASSAGE_OV = 80;
+    const pPostings = new Map<string, Array<[number, number]>>();
+    const pOwner: string[] = [];
+    const pLen: number[] = [];
+    let pTotal = 0;
+
     let totalLen = 0;
     for (const row of rows) {
       const tf = new Map<string, number>();
@@ -920,6 +940,25 @@ export class KBStore {
       docLen.set(row.id, safeLen);
       totalLen += safeLen;
 
+      /* ── 段级：把这条记忆的正文切成重叠窗口，各自入索引 ── */
+      const body = row.content ?? '';
+      for (let off = 0; off < body.length; off += PASSAGE_W - PASSAGE_OV) {
+        const piece = body.slice(off, off + PASSAGE_W);
+        if (piece.length < 40) break;
+        const ptoks = tokenizeQuery(piece);
+        const pIdx = pOwner.length;
+        pOwner.push(row.id);
+        pLen.push(ptoks.length || 1);
+        pTotal += ptoks.length || 1;
+        const ptf = new Map<string, number>();
+        for (const t of ptoks) ptf.set(t, (ptf.get(t) ?? 0) + 1);
+        for (const [t, f] of ptf) {
+          let pl = pPostings.get(t);
+          if (!pl) { pl = []; pPostings.set(t, pl); }
+          pl.push([pIdx, f]);
+        }
+      }
+
       for (const [token, freq] of tf) {
         let posting = postings.get(token);
         if (!posting) {
@@ -933,6 +972,12 @@ export class KBStore {
     const docCount = rows.length;
     this.lexical = {
       postings,
+      passage: {
+        postings: pPostings,
+        owner: pOwner,
+        len: pLen,
+        avgLen: pOwner.length ? pTotal / pOwner.length : 1,
+      },
       docLen,
       avgDocLen: docCount ? totalLen / docCount : 1,
       docCount,
@@ -948,7 +993,7 @@ export class KBStore {
    * by common words. It returns ranked ENTRY POINTS; the structural pulse still
    * decides what else gets pulled in via the group graph.
    */
-  bm25Search(query: string, opts?: { limit?: number; terms?: WeightedQueryTerm[] }): LexicalHit[] {
+  bm25Search(query: string, opts?: { limit?: number; terms?: WeightedQueryTerm[]; passage?: boolean }): LexicalHit[] {
     const limit = Math.max(1, opts?.limit ?? 20);
     /*
      * `terms` lets the engine pass the query already understood (function words dropped, concept
@@ -982,13 +1027,37 @@ export class KBStore {
       }
     }
 
+    /*
+     * 段级：同一个查询在**段**上打分，再按文档取 max。
+     * 为什么这样能救回"埋在长文档里的短语"：整块打分时 BM25 的 dl/avgDocLen 会惩罚长文档，
+     * 3000 字块里 4–8 字短语的贡献被压到接近 0；段让短语与它所在的 240 字段同尺度竞争。
+     */
+    let passageScore: Map<string, number> | null = null;
+    if (opts?.passage && idx.passage) {
+      const pi = idx.passage;
+      passageScore = new Map<string, number>();
+      for (const token of tokens) {
+        const posting = pi.postings.get(token);
+        if (!posting) continue;
+        const df = posting.length;
+        const idf = Math.log(1 + (pi.owner.length - df + 0.5) / (df + 0.5));
+        for (const [pIdx, tf] of posting) {
+          const denom = tf + BM25_K1 * (1 - BM25_B + BM25_B * (pi.len[pIdx] / pi.avgLen));
+          const sc = (weights.get(token) ?? 1) * idf * ((tf * (BM25_K1 + 1)) / (denom || 1));
+          const memId = pi.owner[pIdx];
+          const prev = passageScore.get(memId) ?? 0;
+          if (sc > prev) passageScore.set(memId, sc); /* max-pooling */
+        }
+      }
+    }
     const hits: LexicalHit[] = [];
 
     // Rank FIRST, then batch-load only the winners.
     // The previous version called getMemory() once per scoring hit, which is an
     // N+1 — a query matching every row issued one SELECT per row and accounted
     // for essentially 100% of query time.
-    const ranked = [...scores.entries()]
+    const source = passageScore && passageScore.size ? passageScore : scores;
+    const ranked = [...source.entries()]
       .sort((a, b) => b[1] - a[1])
       .slice(0, limit);
     if (!ranked.length) return [];
