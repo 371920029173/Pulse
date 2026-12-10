@@ -25,4 +25,4 @@ export { mergeKnowledgeBases } from './merge.js';
 export type { MergeKbResult } from './merge.js';
 export { localEmbed, LOCAL_EMBED_DIM } from './embedding.js';
 export { tokenize } from './tokenize.js';
-export { SessionKBPool, sessionKbPath, safeSessionId } from './session-kb.js';
+export { SessionKBPool, sessionKbPath, safeSessionId, shouldUseSessionKb } from './session-kb.js';

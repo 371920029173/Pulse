@@ -109,3 +109,25 @@ export class SessionKBPool {
     }
   }
 }
+
+/**
+ * 这个会话该不该用独立库。
+ *
+ * 规则：会话**创建时间晚于**会话库启用时间才用。老会话继续走全局库 ——
+ * 它们的记忆都在那里，一旦切到空库就等于失忆（实测过：50 条判据红）。
+ *
+ * 三个边界都是刻意的：
+ *   · enabledAt 缺失或非法 → 不用会话库（宁可维持现状，也不能悄悄把记忆搬走）；
+ *   · sessionCreatedAt 缺失 → 不用（无法判断新旧，就当成老的）；
+ *   · 显式 force=true → 用（测试与手动迁移需要）。
+ */
+export function shouldUseSessionKb(
+  sessionCreatedAt: number | undefined,
+  enabledAt: number | undefined,
+  force = false,
+): boolean {
+  if (force) return true;
+  if (!Number.isFinite(enabledAt) || (enabledAt ?? 0) <= 0) return false;
+  if (!Number.isFinite(sessionCreatedAt) || (sessionCreatedAt ?? 0) <= 0) return false;
+  return (sessionCreatedAt as number) > (enabledAt as number);
+}
