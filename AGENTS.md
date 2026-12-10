@@ -153,7 +153,7 @@ visible symptom. See `docs/context-and-caching.md` for the measurements.
 | React UI | `packages/ui/src` |
 | Electron shell | `packages/desktop` |
 | MCP 文档服务 | `scripts/mcp-md-server.mjs`（把 docs/ 暴露成 MCP 资源） |
-| 召回/评测脚本 | `scripts/recall-eval.mjs`、`recall-eval3.mjs`（多通道对照）、`recall-falsify.mjs`（证伪：加干扰项） `recall-eval-real5.mjs`（真实对话语料：token 题 / 短语题）、`recall-diag*.mjs`（分量诊断） `recall-eval-real3.mjs`（分块对照）、`recall-eval-real4.mjs`（查询形态对照）、`recall-diag-bm25.mjs` / `recall-diag-final.mjs`（BM25 与分词诊断） `passage-probe.mjs`（段级索引对照：整块 BM25 vs 240 字窗口 max-pooling） `recall-failures.mjs`（失败样本分类：近失/深失/未召回） `recall-stability.mjs`（多样本稳定性：四批互不相交的题）、`concept-probe.mjs` / `synonym-probe.mjs` / `passage-probe.mjs`（近义/段级探针） `e2e-kb-query.mjs`（端到端：走 createKBTools → kb_query 看渲染）、`recall-floors.mjs`（批次下限对比） |
+| 召回/评测脚本 | `scripts/recall-eval.mjs`、`recall-eval3.mjs`（多通道对照）、`recall-falsify.mjs`（证伪：加干扰项） `recall-eval-real5.mjs`（真实对话语料：token 题 / 短语题）、`recall-diag*.mjs`（分量诊断） `recall-eval-real3.mjs`（分块对照）、`recall-eval-real4.mjs`（查询形态对照）、`recall-diag-bm25.mjs` / `recall-diag-final.mjs`（BM25 与分词诊断） `passage-probe.mjs`（段级索引对照：整块 BM25 vs 240 字窗口 max-pooling） `recall-failures.mjs`（失败样本分类：近失/深失/未召回） `recall-stability.mjs`（多样本稳定性：四批互不相交的题）、`concept-probe.mjs` / `synonym-probe.mjs` / `passage-probe.mjs`（近义/段级探针） `e2e-kb-query.mjs`（端到端：走 createKBTools → kb_query 看渲染）、`recall-floors.mjs`（批次下限对比） `ab-product-path.mjs`（产品路径 A/B：kb_query 工具层）、`session-scope-probe.mjs`（会话库/跨会话取数实验） |
 | Evaluators | `evals/` |
 | Regression check scripts | `scripts/` |
 
