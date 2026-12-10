@@ -197,6 +197,20 @@ function anchorsFrom(files: string[], root: string): Array<{ path: string; size?
   return out;
 }
 export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBToolSet {
+  /**
+   * 这条节点在哪个库里：会话库优先，其次全局库。
+   *
+   * 只用于**按 id** 的操作。id 全局唯一，先会话后全局不会读错库；
+   * 反过来（只查全局）会让会话自己写的节点"写完即读不到"。
+   */
+  const engineForNode = (id: string): GroupKBEngine => {
+    const ses = opts?.sessionEngine;
+    if (ses) {
+      const store = (ses as unknown as { store: { getMemory(i: string): unknown } }).store;
+      if (store.getMemory(id)) return ses;
+    }
+    return engine;
+  };
   const toolMap = new Map<string, { def: ToolDefinition; fn: (args: Record<string, unknown>) => Promise<string> }>();
 
   /**
@@ -514,12 +528,13 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
     async (args) => {
       const id = String(args.id ?? args.nodeId ?? '').trim().replace(/^\[?Node:\s*/i, '').replace(/\]$/, '').trim();
       if (!id) return 'Error: 必须给 id（kb_query 结果里的 [Node: …]）';
-      const mem: MemoryNode | undefined = engine['store'].getMemory(id);
+      const owner = engineForNode(id);
+      const mem: MemoryNode | undefined = owner['store'].getMemory(id);
       if (!mem) return `Error: Memory not found: ${id}`;
       const retired = retirementOf(mem);
       const version = versionOf(mem);
-      const groups = typeof engine.findGroupForMemory === 'function'
-        ? engine.findGroupForMemory(id).map((g) => g.name).filter(Boolean)
+      const groups = typeof owner.findGroupForMemory === 'function'
+        ? owner.findGroupForMemory(id).map((g) => g.name).filter(Boolean)
         : [];
       const lines = [`${mem.title} (${mem.kind})${version > 1 ? ` v${version}` : ''}${retired ? ' [已退役]' : ''}`];
       if (groups.length) lines.push(`group: ${groups.join(' | ')}`);

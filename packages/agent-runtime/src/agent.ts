@@ -534,7 +534,7 @@ export class Agent {
     this.isSubagent = Boolean(opts?.isSubagent);
     this.kbReadOnly = opts?.kbReadOnly === true;
     /* L0 目录卡：构造时算一次就冻住（每轮重算会让系统消息每轮都变，前缀缓存全灭）。 */
-    this.kbIndexCard = composeKbIndexCard(kbEngine);
+    this.kbIndexCard = composeKbIndexCard(this.scopedKb());
     /*
      * The run trace is built here rather than in the field initialiser so the workspace root is
      * already available, and so a subagent gets one too: "who did which step" is a question the
@@ -2193,6 +2193,15 @@ export class Agent {
    * 启用条件写在 `shouldUseSessionKb` 里：会话创建时间晚于 `SHE_KB_SESSION_ENABLED_AT`。
    * 没有那个环境变量就**一律不生效** —— 老会话的记忆都在全局库，切到空库等于失忆。
    */
+  /**
+   * 本会话真正该用的库：会话库启用时是它，否则是全局库。
+   *
+   * 提示词侧（自动召回、L0 目录卡）必须走这里，不能直接用 this.kbEngine —— 否则
+   * "一个会话一个库"只在工具里成立，模型每轮仍会看到别的会话的记忆。
+   */
+  private scopedKb(): GroupKBEngine {
+    return this.sessionScopedEngine() ?? this.kbEngine;
+  }
   private sessionScopedEngine(): GroupKBEngine | undefined {
     if (!this.sessionId) return undefined;
     const enabledAt = Number(process.env.SHE_KB_SESSION_ENABLED_AT ?? 0);
@@ -2308,7 +2317,7 @@ export class Agent {
     }
     if (this.autoRecallFor !== content) {
       this.autoRecallFor = content;
-      this.autoRecallBlock = renderAutoRecall(this.kbEngine, content);
+      this.autoRecallBlock = renderAutoRecall(this.scopedKb(), content);
       this.autoRecallStatus = describeRecall(this.autoRecallBlock, plan.reason);
     }
     /*
