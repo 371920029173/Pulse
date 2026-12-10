@@ -344,6 +344,11 @@ export interface SheConfig {
     compression: 'off' | 'light' | 'balanced' | 'aggressive' | 'auto';
     /** 是否允许压缩时删减历史记录。默认 false：一条都不删。 */
     allowHistoryReduction: boolean;
+  /**
+   * 上下文模式占比（0–100）：x% 走传统上下文（带压缩），(100−x)% 走会话库那条新路径。
+   * 100 = 完全老式，0 = 全新式，50 = 各一半（默认）。
+   */
+  modeSplit: number;
     /**
      * 接近窗口上限时自动压缩。默认**开着** —— 见 DEFAULTS 里那一组默认值的说明：
      * 它不删盘上的任何东西，而关掉它的后果是会话一到窗口就死在那儿。
@@ -499,6 +504,7 @@ const DEFAULTS: SheConfig = {
   context: {
     compression: 'off',
     allowHistoryReduction: false,
+    modeSplit: 50,
     /*
      * 和上面两个"默认什么都不做"不同，这一对默认**开着**，而且这是刻意的：它们改的是"发给模型的
      * 那一份"，盘上的转写一条不丢（`historyForDisk()` 照旧完整），而关掉它的后果不是"什么都不做"，
@@ -1110,6 +1116,16 @@ export function loadConfig(workspaceRoot?: string): SheConfig {
   if (env.SHE_ALLOW_HISTORY_REDUCTION !== undefined) {
     const raw = env.SHE_ALLOW_HISTORY_REDUCTION.trim().toLowerCase();
     config.context.allowHistoryReduction = ['1', 'true', 'yes', 'on'].includes(raw);
+
+  /*
+   * 上下文模式占比。坏值一律回退到默认 50 —— 它直接决定预算怎么切，NaN 流进去会让
+   * 两边都拿不到 token。0 与 100 是合法值（各自等于"全老式"/"全新式"）。
+   */
+  const splitRaw = process.env.SHE_CONTEXT_SPLIT;
+  if (splitRaw !== undefined && splitRaw !== '') {
+    const n = Number(splitRaw);
+    config.context.modeSplit = Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 50;
+  }
   }
   /*
    * 上下文天花板。`SHE_CONTEXT_WINDOW` 认正整数；0 与写坏的值都表示"按模型名自动识别"。
