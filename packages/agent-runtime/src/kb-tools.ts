@@ -626,13 +626,21 @@ function suggestCrossGroupNeighbour(
 
       const nodeKind: ValidKind = VALID_KINDS.includes(kind as ValidKind) ? kind as ValidKind : 'fact';
 
-      let group = engine['store'].getAllGroups().find((g: { name: string }) => g.name === groupName);
+      /*
+       * 写哪一边要先定，再谈组。
+       *
+       * 曾经先在全库查/建组、后把节点写进会话库，结果是会话库里一个指向全局组 id 的孤儿节点 ——
+       * 查不到，也不报错。组与节点必须在同一个库里。
+       */
+      const writeEngine = args.scope === 'global' || !opts?.sessionEngine ? engine : opts.sessionEngine;
+
+      let group = writeEngine['store'].getAllGroups().find((g: { name: string }) => g.name === groupName);
 
       // `<group>/part-N` is a structural bucket made by an automatic split, not a topic: write to the
       // logical group instead (writing into a part is what made parts overflow and nest).
       let redirected = '';
       if (group) {
-        const logical = engine.resolveLogicalGroup(group.id);
+        const logical = writeEngine.resolveLogicalGroup(group.id);
         if (logical && logical.id !== group.id) {
           redirected = ` (redirected from split part "${groupName}" to its logical group "${logical.name}")`;
           groupName = logical.name;
@@ -650,7 +658,7 @@ function suggestCrossGroupNeighbour(
        */
       let sameTitle: MemoryNode[] = [];
       if (group) {
-        sameTitle = engine.findByTitle(group.id, title);
+        sameTitle = writeEngine.findByTitle(group.id, title);
         const target = sameTitle[sameTitle.length - 1];
         const kindDiffers = args.kind !== undefined && target !== undefined && target.kind !== nodeKind;
         if (target && onExisting !== 'add') {
@@ -660,7 +668,7 @@ function suggestCrossGroupNeighbour(
           if (onExisting === 'update') {
             const patch: KBMemoryPatch = { content };
             if (args.kind !== undefined) patch.kind = nodeKind;
-            const r = engine.reviseMemory(target.id, patch, 'kb_upsert onExisting=update');
+            const r = writeEngine.reviseMemory(target.id, patch, 'kb_upsert onExisting=update');
             return `Updated memory "${r.after.title}" in group "${groupName}" [Node: ${target.id}, Group: ${group.id}] —— ${describeChange(r)}${redirected}`;
           }
           return [
@@ -674,7 +682,7 @@ function suggestCrossGroupNeighbour(
           ].join('\n');
         }
       } else {
-        group = engine.createGroup(groupName);
+        group = writeEngine.createGroup(groupName);
       }
 
       // Maintained write: keeps the target group from growing unbounded.
@@ -686,8 +694,6 @@ function suggestCrossGroupNeighbour(
       const anchors = Array.isArray(args.files)
         ? anchorsFrom((args.files as unknown[]).map(String), root)
         : [];
-      /* scope:"global" 才写全局；默认写会话库（会话自己的记忆不该污染全局）。 */
-      const writeEngine = args.scope === 'global' || !opts?.sessionEngine ? engine : opts.sessionEngine;
       const mem = writeEngine.addMemoryMaintained(
         group.id, nodeKind, title, content,
         { ...(recallWhen ? { recallWhen } : { noRecallWhen: true }), ...(anchors.length ? { anchors } : {}) },
@@ -696,7 +702,7 @@ function suggestCrossGroupNeighbour(
         ? `（同组已有同题有效节点 ${sameTitle.map((m) => m.id).join(', ')}，按 onExisting="add" 并存）`
         : '';
       const neighbour = suggestCrossGroupNeighbour(
-        (q) => engine.query(q), engine['store'], mem);
+        (q) => writeEngine.query(q), writeEngine['store'], mem);
       const suggestion = neighbour
         ? `\n共振最强的跨组邻居：「${neighbour.title}」[Node: ${neighbour.id}]。要连就调 kb_link（kind="weak"）——`
           + '这里只建议、不自动建边：没有删边的工具，自动建就撤不回来。'
