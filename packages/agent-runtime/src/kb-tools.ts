@@ -317,16 +317,16 @@ export function createKBTools(engine: GroupKBEngine, opts?: KBToolOptions): KBTo
        * 于是 result 与以前**逐字节相同** —— 这是"off 就是零影响"的落点。
        */
       /*
-       * 先查会话库：它是这个 chat 自己的记忆。会话库里有东西就用它，不再混全局 ——
-       * 混在一起会让两个库的弱命中互相污染（串味），而"一个 chat 一个库"要的正是隔离。
+       * 会话库就是"这个 chat 的记忆"，**不回落**：空就是没找到。
+       *
+       * 用户口径（2026-12-10）：「一个会话一个库，跨会话就该是 0」。
+       * 所以这里不做"会话空就查全局"——那等于让跨会话记忆偷渡进来，与设计相反。
+       * 跨会话可见的唯一入口是写入时的 scope:"global"。
        */
       const session = opts?.sessionEngine;
-      const scoped = session
-        ? session.query(query, includeRetired ? { budget, includeRetired } : { budget })
-        : null;
-      const pick = scoped && scoped.nodes.length ? scoped : null;
-      const base = pick ?? engine.query(query, includeRetired ? { budget, includeRetired } : { budget });
-      const activeEngine = pick ? session! : engine;
+      const activeEngine = session ?? engine;
+      const scopeLabel = session ? '会话库' : '全局库'; /* 目前只用于排查日志 */
+      const base = activeEngine.query(query, includeRetired ? { budget, includeRetired } : { budget });
       const qvec = await embedQueryVector(query);
       /*
        * 重排：用候选集内的词信息量压掉"到处都是"的词。实测（scripts/recall-eval3.mjs）：
