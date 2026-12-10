@@ -11,7 +11,7 @@ import type {
   ContextWindowInfo,
 } from '@she/shared';
 import { createLogger, resolveModel, resolveSubagentModel, describeModel, resolveContextWindow, describeContextWindow } from '@she/shared';
-import type { GroupKBEngine } from '@she/kb';
+import { shouldUseSessionKb, KBStore, SessionKBPool, GroupKBEngine } from '@she/kb';
 import { renderAutoRecall, shouldAutoRecall } from './auto-recall.js';
 import { OpenAIProvider } from './providers/openai.js';
 import { AnthropicProvider } from './providers/anthropic.js';
@@ -684,7 +684,10 @@ export class Agent {
       this.executors.set(def.name, (args) => webTools.execute(def.name, args));
     }
 
+    /* 会话库：只有"启用之后新建的会话"才用（默认不生效，见 sessionScopedEngine）。 */
+    const sessionEngine = this.sessionScopedEngine();
     const kbTools = createKBTools(kbEngine, {
+      ...(sessionEngine ? { sessionEngine } : {}),
       onQueryResult: (result) => {
         this.toolEventSink?.({ type: 'kb_result', kbResult: result });
       },
@@ -2176,6 +2179,33 @@ export class Agent {
    */
   private compactionNote = '';
 
+  /** 会话级独立库池（每个 chat 一个库）。 */
+  private sessionKbPool?: SessionKBPool;
+
+  /**
+   * 本会话的独立库；不满足启用条件时返回 undefined（= 继续用全局库）。
+   *
+   * 启用条件写在 `shouldUseSessionKb` 里：会话创建时间晚于 `SHE_KB_SESSION_ENABLED_AT`。
+   * 没有那个环境变量就**一律不生效** —— 老会话的记忆都在全局库，切到空库等于失忆。
+   */
+  private sessionScopedEngine(): GroupKBEngine | undefined {
+    if (!this.sessionId) return undefined;
+    const enabledAt = Number(process.env.SHE_KB_SESSION_ENABLED_AT ?? 0);
+    const createdAt = Number((this as unknown as { sessionCreatedAt?: number }).sessionCreatedAt ?? 0);
+    if (!shouldUseSessionKb(createdAt, enabledAt)) return undefined;
+    try {
+      if (!this.sessionKbPool) {
+        this.sessionKbPool = new SessionKBPool({
+          workspaceRoot: this.config.workspace.root,
+          open: (dbPath) => new GroupKBEngine(new KBStore(dbPath), this.config.kb),
+        });
+      }
+      return this.sessionKbPool.get(this.sessionId);
+    } catch (err) {
+      log.warn("会话库不可用，退回全局库：" + (err instanceof Error ? err.message : String(err)));
+      return undefined;
+    }
+  }
   private messagesForRequest(): { messages: LLMMessage[] } {
     this.persistFrozenSystemMessage();
     const systemMessage = this.systemMessage();
