@@ -469,7 +469,7 @@ export class Agent {
     private sandboxTools: ToolSet,
     /** Conversation this agent serves; scopes per-chat state such as plans. */
     private sessionId: string | null = null,
-    opts?: {
+    private opts?: {
       /**
        * Enables `schedule_*` tools when provided.
        *
@@ -522,6 +522,11 @@ export class Agent {
        * the copy and die with it, so they cannot reach the parent either way.
        */
       kbReadOnly?: boolean;
+      /**
+       * 本会话的创建时间（毫秒）。会话库启用策略用它判断"这个会话是不是启用之后建的"。
+       * 由 server 传进来 —— agent 自己只有 sessionId，猜时间的方向只有一种：把老会话的记忆搬空。
+       */
+      sessionCreatedAt?: number;
     },
   ) {
     this.subagentRunner = opts?.subagentRunner ?? null;
@@ -2191,7 +2196,7 @@ export class Agent {
   private sessionScopedEngine(): GroupKBEngine | undefined {
     if (!this.sessionId) return undefined;
     const enabledAt = Number(process.env.SHE_KB_SESSION_ENABLED_AT ?? 0);
-    const createdAt = Number((this as unknown as { sessionCreatedAt?: number }).sessionCreatedAt ?? 0);
+    const createdAt = Number(this.opts?.sessionCreatedAt ?? 0);
     if (!shouldUseSessionKb(createdAt, enabledAt)) return undefined;
     try {
       if (!this.sessionKbPool) {

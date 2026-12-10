@@ -1889,7 +1889,19 @@ function makeAgent(cfg: SheConfig, sessionId?: string | null): Agent {
     setProgressSink: (sink: ((text: string) => void) | null) => base.setProgressSink?.(sink),
   };
 
+  /*
+   * 会话库启用策略要用会话的创建时间：只有启用之后新建的会话才切独立库。
+   * 读不到就留 undefined —— shouldUseSessionKb 对缺失值返回 false，行为与现在一致。
+   */
+  const sessionCreatedRaw = sessionId ? findSession(sessionId)?.session.created_at : undefined;
+  const sessionCreatedAt =
+    typeof sessionCreatedRaw === 'number'
+      ? sessionCreatedRaw
+      : sessionCreatedRaw
+        ? Date.parse(String(sessionCreatedRaw))
+        : undefined;
   const agent = new Agent(local, engineFor(local.kb.dbPath), merged, sessionId ?? null, {
+    sessionCreatedAt,
     subagentRunner: sessionId ? makeSubagentRunner(local, sessionId) : undefined,
       onTaskEvent: (e) => { taskBoard.upsert(e); },
     // Scheduling tools come from the server's store, so the agent and the
